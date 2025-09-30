@@ -108,6 +108,21 @@ h1 {
     font-size: 0.9rem;
 }
 
+.disclaimer {
+    margin-top: 2rem;
+    padding: 1rem;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 10px;
+    max-width: 400px;
+}
+
+.disclaimer p {
+    font-size: 0.75rem;
+    opacity: 0.7;
+    line-height: 1.4;
+}
+
 /* Tracking Screen */
 .tracking-container {
     text-align: center;
