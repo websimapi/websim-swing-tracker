@@ -17,10 +17,9 @@ let lastAcceleration = 0;
 let swingDirection = 0; // -1 for backward, 1 for forward, 0 for neutral
 let peakDetectionWindow = [];
 let isInSwing = false;
-let directionChangeFrames = 0;
-let currentDirection = 0;
-const DIRECTION_CHANGE_THRESHOLD = 8; // frames needed to confirm direction change
-const SWING_COOLDOWN = 1000; // minimum ms between swing counts
+let baselineAcceleration = 0;
+let calibrationSamples = [];
+let isCalibrated = false;
 
 // Screen management
 const screens = {
@@ -53,6 +52,10 @@ function startTracking() {
     swingCount = 0;
     maxAcceleration = 0;
     accelerationHistory = [];
+    isCalibrated = false;
+    calibrationSamples = [];
+    baselineAcceleration = 0;
+    lastPeakTime = Date.now(); // Set initial time to prevent immediate counting
     
     showScreen('tracking');
     
@@ -86,57 +89,85 @@ function handleMotion(event) {
     // Calculate rotation magnitude (angular velocity)
     const rotationMagnitude = Math.sqrt(alpha * alpha + beta * beta + gamma * gamma);
     
-    // Combined swing intensity (acceleration + rotation)
-    const swingIntensity = totalAcceleration + (rotationMagnitude * 2);
+    // Calibration phase - collect baseline samples when phone is still/in pocket
+    if (!isCalibrated) {
+        calibrationSamples.push(totalAcceleration);
+        if (calibrationSamples.length >= 30) {
+            baselineAcceleration = calibrationSamples.reduce((a, b) => a + b, 0) / calibrationSamples.length;
+            isCalibrated = true;
+            console.log('Calibrated baseline:', baselineAcceleration);
+        }
+        return;
+    }
+    
+    // Calculate deviation from baseline (removes gravity/static noise)
+    const accelerationDeviation = Math.abs(totalAcceleration - baselineAcceleration);
+    
+    // Combined swing intensity (acceleration deviation + rotation)
+    const swingIntensity = accelerationDeviation + (rotationMagnitude * 2);
     
     accelerationHistory.push(swingIntensity);
     if (accelerationHistory.length > 20) accelerationHistory.shift();
     
-    // Calculate acceleration change (derivative)
+    // Detect swing peaks using derivative and threshold
     const accelerationChange = swingIntensity - lastAcceleration;
-    
-    // Detect direction based on acceleration change
-    let newDirection = 0;
-    if (accelerationChange > 1.5) {
-        newDirection = 1; // accelerating forward
-    } else if (accelerationChange < -1.5) {
-        newDirection = -1; // accelerating backward
-    }
-    
-    // Track consistent direction changes
-    if (newDirection !== 0 && newDirection !== currentDirection) {
-        directionChangeFrames++;
-    } else if (newDirection === currentDirection) {
-        directionChangeFrames = 0;
-    }
+    peakDetectionWindow.push({ 
+        intensity: swingIntensity, 
+        change: accelerationChange, 
+        rotation: rotationMagnitude,
+        timestamp: Date.now()
+    });
+    if (peakDetectionWindow.length > 7) peakDetectionWindow.shift();
     
     const now = Date.now();
     
-    // Only count a swing when direction has consistently changed
-    if (directionChangeFrames >= DIRECTION_CHANGE_THRESHOLD && 
-        now - lastPeakTime > SWING_COOLDOWN &&
-        swingIntensity > 12) {
+    // Detect swing direction change (peak detection)
+    if (peakDetectionWindow.length >= 7) {
+        const recent = peakDetectionWindow.slice(-5);
+        const avgIntensity = recent.reduce((sum, d) => sum + d.intensity, 0) / recent.length;
+        const avgRotation = recent.reduce((sum, d) => sum + d.rotation, 0) / recent.length;
         
-        swingCount++;
-        lastPeakTime = now;
-        currentDirection = newDirection;
-        directionChangeFrames = 0;
+        // Find if there's a clear peak in the middle of our window
+        const middle = recent[2];
+        const isPeak = middle.intensity > recent[0].intensity && 
+                       middle.intensity > recent[1].intensity &&
+                       middle.intensity > recent[3].intensity &&
+                       middle.intensity > recent[4].intensity;
         
-        document.getElementById('swingCount').textContent = swingCount;
+        // A swing is detected when:
+        // 1. Clear peak detected in the middle of window
+        // 2. Significant rotation is present (>2.5 rad/s)
+        // 3. High enough intensity deviation from baseline (>5)
+        // 4. At least 800ms has passed since last swing (realistic swing period)
+        const timeSinceLastSwing = now - lastPeakTime;
         
-        // Trigger a small vibration feedback if available
-        if (navigator.vibrate) {
-            navigator.vibrate(50);
+        if (isPeak && 
+            avgRotation > 2.5 && 
+            middle.intensity > 5 && 
+            timeSinceLastSwing > 800) {
+            
+            swingCount++;
+            lastPeakTime = now;
+            isInSwing = true;
+            document.getElementById('swingCount').textContent = swingCount;
+            
+            // Trigger a small vibration feedback if available
+            if (navigator.vibrate) {
+                navigator.vibrate(50);
+            }
+        }
+        
+        // Reset swing state when intensity drops
+        if (avgIntensity < 3 && timeSinceLastSwing > 1000) {
+            isInSwing = false;
         }
     }
     
-    // Track max intensity and convert to estimated height in feet
-    if (swingIntensity > maxAcceleration) {
-        maxAcceleration = swingIntensity;
-        // Convert acceleration magnitude to estimated swing height in feet
-        // Calibrated: intensity of ~15-20 = ~6-8 feet, 25-30 = ~10-12 feet
-        const heightInFeet = Math.max(0, (maxAcceleration - 10) * 0.5);
-        document.getElementById('maxHeight').textContent = heightInFeet.toFixed(1) + " ft";
+    // Track max intensity (height indicator) - only after calibration
+    const displayIntensity = swingIntensity;
+    if (displayIntensity > maxAcceleration) {
+        maxAcceleration = displayIntensity;
+        document.getElementById('maxHeight').textContent = Math.round(maxAcceleration);
     }
     
     lastAcceleration = swingIntensity;
@@ -187,10 +218,7 @@ async function showResults() {
         `${minutes}:${seconds.toString().padStart(2, '0')}`;
     document.getElementById('totalSwings').textContent = sessionData.totalSwings;
     document.getElementById('avgSpeed').textContent = sessionData.avgSpeed;
-    
-    // Convert max intensity to feet for display
-    const heightInFeet = Math.max(0, (sessionData.maxIntensity - 10) * 0.5);
-    document.getElementById('maxIntensity').textContent = heightInFeet.toFixed(1) + " ft";
+    document.getElementById('maxIntensity').textContent = sessionData.maxIntensity;
     
     // Generate achievement
     await generateAchievement();
