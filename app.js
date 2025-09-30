@@ -3,12 +3,7 @@ let isTracking = false;
 let startTime = null;
 let swingCount = 0;
 let maxIntensity = 0;
-let sessionData = {
-    duration: 0,
-    totalSwings: 0,
-    avgSpeed: 0,
-    maxIntensity: 0
-};
+let maxHeight = 0; // Actual height in meters
 
 // Simple accelerometer-based detection
 let lastAccelerationDirection = 0; // -1, 0, or 1
@@ -55,6 +50,7 @@ function startTracking() {
     startTime = Date.now();
     swingCount = 0;
     maxIntensity = 0;
+    maxHeight = 0;
     lastAccelerationDirection = 0;
     smoothedAcceleration = 0;
     accelerationHistory = [];
@@ -63,13 +59,27 @@ function startTracking() {
     showScreen('tracking');
     
     document.getElementById('swingCount').textContent = '0';
-    document.getElementById('maxHeight').textContent = '0';
+    updateHeightDisplay(0);
     
     // Start motion listener
     window.addEventListener('devicemotion', handleMotion);
     
     // Update timer
     updateTimer();
+}
+
+function updateHeightDisplay(heightInMeters) {
+    const locale = navigator.language || 'en-US';
+    const isUS = locale.startsWith('en-US') || locale.startsWith('en-us');
+    
+    if (isUS) {
+        // Convert to feet (1 meter = 3.28084 feet)
+        const feet = heightInMeters * 3.28084;
+        document.getElementById('maxHeight').textContent = `${feet.toFixed(1)} ft`;
+    } else {
+        // Keep in meters
+        document.getElementById('maxHeight').textContent = `${heightInMeters.toFixed(1)} m`;
+    }
 }
 
 function handleMotion(event) {
@@ -141,11 +151,16 @@ function handleMotion(event) {
             arcMagnitude: arcMagnitude.toFixed(2)
         });
         
-        // Track intensity (max acceleration magnitude)
+        // Track intensity and estimate height
+        // Rough estimation: intensity relates to swing arc, convert to approximate height
+        // Using physics approximation: higher acceleration = higher swing
         const intensity = Math.abs(currentAcceleration);
         if (intensity > maxIntensity) {
             maxIntensity = intensity;
-            document.getElementById('maxHeight').textContent = Math.round(maxIntensity * 10);
+            // Estimate height: acceleration to height conversion (rough approximation)
+            // Using v² = 2gh rearranged, where acceleration gives us velocity estimate
+            maxHeight = (intensity * intensity) / (2 * 9.8); // h = a²/(2g)
+            updateHeightDisplay(maxHeight);
         }
         
         // Play ding sound
