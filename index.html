@@ -25,16 +25,40 @@
                 <div class="pulse-indicator"></div>
                 <h2>Tracking...</h2>
                 <p class="tracking-time">0:00</p>
-                <div class="live-stats">
-                    <div class="stat">
-                        <span class="stat-label">Swings</span>
-                        <span class="stat-value" id="swingCount">0</span>
+                
+                <div class="stats-grid-tracking">
+                    <div class="stat-card-live">
+                        <span class="stat-icon-small">🔄</span>
+                        <span class="stat-value-live" id="swingCount">0</span>
+                        <span class="stat-label-small">Swings</span>
                     </div>
-                    <div class="stat">
-                        <span class="stat-label">Max Height</span>
-                        <span class="stat-value" id="maxHeight">0</span>
+                    <div class="stat-card-live">
+                        <span class="stat-icon-small">📈</span>
+                        <span class="stat-value-live" id="maxHeight">0 ft</span>
+                        <span class="stat-label-small">Max Height</span>
+                    </div>
+                    <div class="stat-card-live">
+                        <span class="stat-icon-small">⚡</span>
+                        <span class="stat-value-live" id="currentSpeed">0</span>
+                        <span class="stat-label-small">Speed</span>
+                    </div>
+                    <div class="stat-card-live">
+                        <span class="stat-icon-small">📊</span>
+                        <span class="stat-value-live" id="avgSpeedLive">0</span>
+                        <span class="stat-label-small">Avg Speed</span>
+                    </div>
+                    <div class="stat-card-live">
+                        <span class="stat-icon-small">🔥</span>
+                        <span class="stat-value-live" id="peakIntensity">0</span>
+                        <span class="stat-label-small">Peak Power</span>
+                    </div>
+                    <div class="stat-card-live">
+                        <span class="stat-icon-small">⏱️</span>
+                        <span class="stat-value-live" id="swingRate">0/min</span>
+                        <span class="stat-label-small">Swing Rate</span>
                     </div>
                 </div>
+                
                 <button id="stopBtn" class="secondary-btn">Finish Session</button>
             </div>
         </div>

@@ -60,6 +60,7 @@ function startTracking() {
     
     document.getElementById('swingCount').textContent = '0';
     updateHeightDisplay(0);
+    updateLiveStats();
     
     // Start motion listener
     window.addEventListener('devicemotion', handleMotion);
@@ -142,7 +143,13 @@ function handleMotion(event) {
         peakAcceleration = currentAcceleration;
         valleyAcceleration = currentAcceleration;
         
-        document.getElementById('swingCount').textContent = swingCount;
+        // Update swing count with pulse effect
+        const swingCountEl = document.getElementById('swingCount');
+        swingCountEl.textContent = swingCount;
+        swingCountEl.closest('.stat-card-live')?.classList.add('pulse');
+        setTimeout(() => {
+            swingCountEl.closest('.stat-card-live')?.classList.remove('pulse');
+        }, 300);
         
         console.log('🎯 SWING!', {
             count: swingCount,
@@ -181,6 +188,32 @@ function handleMotion(event) {
     // Store for stats
     accelerationHistory.push(Math.abs(currentAcceleration));
     if (accelerationHistory.length > 100) accelerationHistory.shift();
+    
+    // Update live stats periodically
+    updateLiveStats();
+}
+
+function updateLiveStats() {
+    if (!isTracking) return;
+    
+    // Current speed (based on current acceleration magnitude)
+    const currentSpeedValue = Math.abs(currentAcceleration);
+    document.getElementById('currentSpeed').textContent = 
+        currentSpeedValue < 0.5 ? 'Still' : Math.round(currentSpeedValue * 10);
+    
+    // Average speed
+    const avgAcceleration = accelerationHistory.length > 0 
+        ? accelerationHistory.reduce((a, b) => a + b, 0) / accelerationHistory.length 
+        : 0;
+    document.getElementById('avgSpeedLive').textContent = Math.round(avgAcceleration * 10);
+    
+    // Peak intensity
+    document.getElementById('peakIntensity').textContent = Math.round(maxIntensity * 10);
+    
+    // Swing rate (swings per minute)
+    const elapsedMinutes = (Date.now() - startTime) / 60000;
+    const swingRate = elapsedMinutes > 0 ? Math.round(swingCount / elapsedMinutes) : 0;
+    document.getElementById('swingRate').textContent = `${swingRate}/min`;
 }
 
 function updateTimer() {
