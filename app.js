@@ -16,10 +16,13 @@ let currentAcceleration = 0;
 let smoothedAcceleration = 0;
 let accelerationHistory = [];
 const SMOOTHING_FACTOR = 0.3;
-const DIRECTION_CHANGE_THRESHOLD = 1.5; // m/s² - must exceed this to count as intentional movement
+const DIRECTION_CHANGE_THRESHOLD = 2.0; // m/s² - increased from 1.5 to require stronger movement
 const NOISE_FILTER = 0.5; // Ignore tiny movements
 let lastSwingTime = 0;
-const MIN_SWING_INTERVAL = 300; // ms - prevent double-counting
+const MIN_SWING_INTERVAL = 600; // ms - increased from 300 to 600 to prevent double-counting
+let peakAcceleration = 0; // Track peak of current swing arc
+let valleyAcceleration = 0; // Track valley of current swing arc
+const PEAK_THRESHOLD = 3.0; // Must reach this intensity before direction change counts
 
 // Screen management
 const screens = {
@@ -89,6 +92,14 @@ function handleMotion(event) {
         currentAcceleration = smoothedAcceleration;
     }
     
+    // Track peaks and valleys in the acceleration arc
+    if (currentAcceleration > peakAcceleration) {
+        peakAcceleration = currentAcceleration;
+    }
+    if (currentAcceleration < valleyAcceleration) {
+        valleyAcceleration = currentAcceleration;
+    }
+    
     // Determine current direction: -1 (negative), 0 (neutral), or 1 (positive)
     let currentDirection = 0;
     if (currentAcceleration > DIRECTION_CHANGE_THRESHOLD) {
@@ -99,21 +110,35 @@ function handleMotion(event) {
     
     // Detect direction change (swing!)
     const now = Date.now();
+    
+    // Calculate the arc magnitude (how far did we swing?)
+    const arcMagnitude = Math.abs(peakAcceleration - valleyAcceleration);
+    
+    // Only count if:
+    // 1. Direction changed
+    // 2. Enough time has passed
+    // 3. The arc was significant enough (not just wobbling)
     if (currentDirection !== 0 && 
         lastAccelerationDirection !== 0 && 
         currentDirection !== lastAccelerationDirection &&
-        now - lastSwingTime > MIN_SWING_INTERVAL) {
+        now - lastSwingTime > MIN_SWING_INTERVAL &&
+        arcMagnitude > PEAK_THRESHOLD) {
         
         // Direction changed! Count a swing
         swingCount++;
         lastSwingTime = now;
+        
+        // Reset peak/valley tracking for next swing
+        peakAcceleration = currentAcceleration;
+        valleyAcceleration = currentAcceleration;
         
         document.getElementById('swingCount').textContent = swingCount;
         
         console.log('🎯 SWING!', {
             count: swingCount,
             direction: currentDirection > 0 ? 'forward' : 'backward',
-            acceleration: currentAcceleration.toFixed(2)
+            acceleration: currentAcceleration.toFixed(2),
+            arcMagnitude: arcMagnitude.toFixed(2)
         });
         
         // Track intensity (max acceleration magnitude)
