@@ -10,6 +10,9 @@ let lastAccelerationDirection = 0; // -1, 0, or 1
 let currentAcceleration = 0;
 let smoothedAcceleration = 0;
 let accelerationHistory = [];
+let currentVelocity = 0; // Track velocity in m/s
+let velocityHistory = [];
+let lastMotionTime = Date.now();
 const SMOOTHING_FACTOR = 0.3;
 const DIRECTION_CHANGE_THRESHOLD = 2.0; // m/s² - increased from 1.5 to require stronger movement
 const NOISE_FILTER = 0.5; // Ignore tiny movements
@@ -89,6 +92,11 @@ function handleMotion(event) {
     const acc = event.accelerationIncludingGravity;
     if (!acc) return;
     
+    // Calculate time delta
+    const now = Date.now();
+    const dt = (now - lastMotionTime) / 1000; // Convert to seconds
+    lastMotionTime = now;
+    
     // Use Y-axis as primary swing direction (forward/backward on swing)
     // Most phones in pocket will have Y-axis aligned with swing motion
     const y = acc.y || 0;
@@ -102,6 +110,20 @@ function handleMotion(event) {
     } else {
         currentAcceleration = smoothedAcceleration;
     }
+    
+    // Calculate velocity: v = v0 + a*dt
+    // Apply decay to velocity to simulate friction/air resistance
+    const VELOCITY_DECAY = 0.95;
+    currentVelocity = (currentVelocity * VELOCITY_DECAY) + (currentAcceleration * dt);
+    
+    // If very small velocity, set to 0
+    if (Math.abs(currentVelocity) < 0.1) {
+        currentVelocity = 0;
+    }
+    
+    // Store velocity for averaging
+    velocityHistory.push(Math.abs(currentVelocity));
+    if (velocityHistory.length > 50) velocityHistory.shift();
     
     // Track peaks and valleys in the acceleration arc
     if (currentAcceleration > peakAcceleration) {
@@ -196,16 +218,41 @@ function handleMotion(event) {
 function updateLiveStats() {
     if (!isTracking) return;
     
-    // Current speed (based on current acceleration magnitude)
-    const currentSpeedValue = Math.abs(currentAcceleration);
-    document.getElementById('currentSpeed').textContent = 
-        currentSpeedValue < 0.5 ? 'Still' : Math.round(currentSpeedValue * 10);
+    // Determine locale for speed units
+    const locale = navigator.language || 'en-US';
+    const isUS = locale.startsWith('en-US') || locale.startsWith('en-us');
+    
+    // Current speed (convert m/s to mph or kph)
+    const speedMps = Math.abs(currentVelocity);
+    let speedDisplay;
+    
+    if (speedMps < 0.1) {
+        speedDisplay = '0';
+    } else if (isUS) {
+        // Convert to mph: 1 m/s = 2.23694 mph
+        const mph = speedMps * 2.23694;
+        speedDisplay = mph.toFixed(1);
+    } else {
+        // Convert to kph: 1 m/s = 3.6 kph
+        const kph = speedMps * 3.6;
+        speedDisplay = kph.toFixed(1);
+    }
+    
+    const speedUnit = isUS ? ' mph' : ' kph';
+    document.getElementById('currentSpeed').textContent = speedDisplay + (speedMps < 0.1 ? '' : speedUnit);
     
     // Average speed
-    const avgAcceleration = accelerationHistory.length > 0 
-        ? accelerationHistory.reduce((a, b) => a + b, 0) / accelerationHistory.length 
+    const avgVelocity = velocityHistory.length > 0 
+        ? velocityHistory.reduce((a, b) => a + b, 0) / velocityHistory.length 
         : 0;
-    document.getElementById('avgSpeedLive').textContent = Math.round(avgAcceleration * 10);
+    
+    let avgSpeedDisplay;
+    if (isUS) {
+        avgSpeedDisplay = (avgVelocity * 2.23694).toFixed(1);
+    } else {
+        avgSpeedDisplay = (avgVelocity * 3.6).toFixed(1);
+    }
+    document.getElementById('avgSpeedLive').textContent = avgSpeedDisplay + speedUnit;
     
     // Peak intensity
     document.getElementById('peakIntensity').textContent = Math.round(maxIntensity * 10);
@@ -239,12 +286,23 @@ function stopTracking() {
     
     // Calculate session stats
     const duration = Math.floor((Date.now() - startTime) / 1000);
-    const avgAcceleration = accelerationHistory.reduce((a, b) => a + b, 0) / accelerationHistory.length || 0;
+    const avgVelocity = velocityHistory.reduce((a, b) => a + b, 0) / velocityHistory.length || 0;
+    
+    // Determine locale for speed units
+    const locale = navigator.language || 'en-US';
+    const isUS = locale.startsWith('en-US') || locale.startsWith('en-us');
+    
+    let avgSpeed;
+    if (isUS) {
+        avgSpeed = (avgVelocity * 2.23694).toFixed(1) + ' mph';
+    } else {
+        avgSpeed = (avgVelocity * 3.6).toFixed(1) + ' kph';
+    }
     
     sessionData = {
         duration,
         totalSwings: swingCount,
-        avgSpeed: Math.round(avgAcceleration * 10),
+        avgSpeed: avgSpeed,
         maxIntensity: Math.round(maxIntensity * 10)
     };
     
