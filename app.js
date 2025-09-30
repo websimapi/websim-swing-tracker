@@ -123,6 +123,10 @@ function handleMotion(event) {
             document.getElementById('maxHeight').textContent = Math.round(maxIntensity * 10);
         }
         
+        // Play ding sound
+        const ding = new Audio('ding.mp3');
+        ding.play().catch(err => console.log('Audio play failed:', err));
+        
         // Vibration feedback
         if (navigator.vibrate) {
             navigator.vibrate(50);
