@@ -12,15 +12,19 @@ let sessionData = {
     maxIntensity: 0
 };
 
-// GPS-based swing detection
+// GPS-based swing detection with improved calibration
 let gpsWatchId = null;
 let centerPosition = null; // Calibrated center point of swing
 let positionHistory = [];
-let lastDistanceFromCenter = 0;
-let swingState = 'center'; // 'center', 'forward', 'backward'
+let lastSide = null; // 'left', 'right', or null
 let maxDistanceThisSwing = 0;
 let isCalibrating = true;
 let calibrationPositions = [];
+let calibrationStartTime = null;
+const CALIBRATION_DURATION = 5000; // 5 seconds of staying still
+const CALIBRATION_STABILITY_THRESHOLD = 1.0; // meters - must stay within this radius
+const SWING_THRESHOLD = 2.5; // meters - must move this far from center to count
+const CENTER_THRESHOLD = 1.5; // meters - this close counts as "at center"
 
 // Motion detection variables - improved tracking
 let lastAcceleration = 0;
@@ -68,7 +72,7 @@ document.getElementById('startBtn').addEventListener('click', async () => {
 
 function startTracking() {
     isTracking = true;
-    startTime = Date.now();
+    startTime = null; // Don't start timer until calibration complete
     swingCount = 0;
     maxAcceleration = 0;
     accelerationHistory = [];
@@ -77,17 +81,18 @@ function startTracking() {
     centerPosition = null;
     isCalibrating = true;
     calibrationPositions = [];
-    swingState = 'center';
-    lastDistanceFromCenter = 0;
+    calibrationStartTime = null;
+    lastSide = null;
     maxDistanceThisSwing = 0;
-    isCalibrated = false;
-    calibrationSamples = [];
-    baselineAcceleration = 0;
-    lastPeakTime = Date.now();
-    lastSwingDirection = 0;
-    noiseThreshold = 2.5;
+    lastPeakTime = 0;
     
     showScreen('tracking');
+    
+    // Update UI to show calibration
+    document.querySelector('.tracking-container h2').textContent = 'Calibrating...';
+    document.querySelector('.tracking-time').textContent = 'Stand still at center';
+    document.getElementById('swingCount').textContent = '0';
+    document.getElementById('maxHeight').textContent = '0';
     
     // Start GPS tracking with high accuracy
     gpsWatchId = navigator.geolocation.watchPosition(
@@ -105,7 +110,7 @@ function startTracking() {
     // Start motion listener (for acceleration data)
     window.addEventListener('devicemotion', handleMotion);
     
-    // Update timer
+    // Update timer (will start after calibration)
     updateTimer();
 }
 
@@ -114,32 +119,74 @@ function handlePosition(position) {
     
     const { latitude, longitude, accuracy } = position.coords;
     
-    // Only use high-accuracy readings (within 20 meters)
-    if (accuracy > 20) {
+    // Only use high-accuracy readings (within 15 meters)
+    if (accuracy > 15) {
         console.log('Low GPS accuracy, skipping:', accuracy);
         return;
     }
     
     const now = Date.now();
     
-    // Calibration phase - establish center point of swing
+    // Calibration phase - establish center point of swing by staying still
     if (isCalibrating) {
         calibrationPositions.push({ latitude, longitude, timestamp: now });
         
-        // Calibrate for 3 seconds to get a good center point
-        if (calibrationPositions.length >= 5 && (now - calibrationPositions[0].timestamp) > 3000) {
-            // Average all calibration positions to get center
-            centerPosition = {
-                latitude: calibrationPositions.reduce((sum, p) => sum + p.latitude, 0) / calibrationPositions.length,
-                longitude: calibrationPositions.reduce((sum, p) => sum + p.longitude, 0) / calibrationPositions.length
-            };
-            isCalibrating = false;
-            console.log('Center calibrated:', centerPosition);
+        // Check if we have enough samples
+        if (calibrationPositions.length >= 3) {
+            // Calculate if all positions are stable (close together)
+            const avgLat = calibrationPositions.reduce((sum, p) => sum + p.latitude, 0) / calibrationPositions.length;
+            const avgLon = calibrationPositions.reduce((sum, p) => sum + p.longitude, 0) / calibrationPositions.length;
+            
+            // Check if all points are within stability threshold
+            const allStable = calibrationPositions.every(pos => {
+                const dist = calculateDistance(avgLat, avgLon, pos.latitude, pos.longitude);
+                return dist < CALIBRATION_STABILITY_THRESHOLD;
+            });
+            
+            if (allStable) {
+                if (!calibrationStartTime) {
+                    calibrationStartTime = now;
+                }
+                
+                // Update calibration progress
+                const elapsed = now - calibrationStartTime;
+                const remaining = Math.ceil((CALIBRATION_DURATION - elapsed) / 1000);
+                if (remaining > 0) {
+                    document.querySelector('.tracking-time').textContent = `Hold still... ${remaining}s`;
+                }
+                
+                // If we've been stable long enough, calibration is complete
+                if (elapsed >= CALIBRATION_DURATION) {
+                    centerPosition = {
+                        latitude: avgLat,
+                        longitude: avgLon
+                    };
+                    isCalibrating = false;
+                    startTime = now; // Start timing now
+                    lastSide = null;
+                    
+                    // Update UI
+                    document.querySelector('.tracking-container h2').textContent = 'Tracking...';
+                    document.querySelector('.tracking-time').textContent = '0:00';
+                    
+                    console.log('✅ Center calibrated:', centerPosition);
+                    
+                    // Vibration feedback
+                    if (navigator.vibrate) {
+                        navigator.vibrate([100, 50, 100]);
+                    }
+                }
+            } else {
+                // Not stable, reset calibration
+                calibrationStartTime = null;
+                calibrationPositions = calibrationPositions.slice(-3); // Keep only recent positions
+                document.querySelector('.tracking-time').textContent = 'Keep still...';
+            }
         }
         return;
     }
     
-    // Calculate distance from center using Haversine formula
+    // Calculate distance from center
     const distanceFromCenter = calculateDistance(
         centerPosition.latitude,
         centerPosition.longitude,
@@ -166,40 +213,43 @@ function handlePosition(position) {
         maxDistanceThisSwing = distanceFromCenter;
     }
     
-    // Detect swing state transitions
-    const DISTANCE_THRESHOLD = 1.5; // meters - minimum distance to count as "away from center"
-    const MIN_SWING_INTERVAL = 1000; // ms - minimum time between swing counts
+    // Determine which side of center we're on
+    let currentSide = null;
     
-    const timeSinceLastSwing = now - lastPeakTime;
-    
-    // Determine current state based on distance
-    let currentState = swingState;
-    
-    if (distanceFromCenter < DISTANCE_THRESHOLD) {
-        currentState = 'center';
-    } else if (distanceFromCenter >= DISTANCE_THRESHOLD) {
-        // Determine direction based on movement trend
-        if (positionHistory.length >= 3) {
-            const recent = positionHistory.slice(-3);
-            const isMovingAway = recent[2].distanceFromCenter > recent[0].distanceFromCenter;
+    if (distanceFromCenter >= CENTER_THRESHOLD) {
+        // We're away from center - determine which side
+        // Use velocity/direction to determine side
+        if (positionHistory.length >= 2) {
+            const prev = positionHistory[positionHistory.length - 2];
+            const latDiff = latitude - centerPosition.latitude;
+            const lonDiff = longitude - centerPosition.longitude;
             
-            if (isMovingAway && swingState === 'center') {
-                // Just left center, going forward or backward
-                currentState = lastDistanceFromCenter >= 0 ? 'forward' : 'backward';
+            // Simple side determination based on dominant direction
+            if (Math.abs(latDiff) > Math.abs(lonDiff)) {
+                currentSide = latDiff > 0 ? 'north' : 'south';
+            } else {
+                currentSide = lonDiff > 0 ? 'east' : 'west';
             }
         }
     }
     
-    // Count swing when returning to center from forward or backward position
-    if (currentState === 'center' && 
-        (swingState === 'forward' || swingState === 'backward') && 
-        timeSinceLastSwing > MIN_SWING_INTERVAL) {
+    // Count swing when:
+    // 1. We were on one side (away from center)
+    // 2. We moved through center (close to center now)
+    // 3. We moved far enough away to count as a real swing
+    const MIN_SWING_INTERVAL = 800; // ms
+    const timeSinceLastSwing = now - lastPeakTime;
+    
+    if (lastSide !== null && // We were away from center
+        currentSide === null && // We're now at center
+        maxDistanceThisSwing >= SWING_THRESHOLD && // We moved far enough
+        timeSinceLastSwing > MIN_SWING_INTERVAL) { // Enough time has passed
         
         swingCount++;
         lastPeakTime = now;
         
         // Update max height based on how far they swung
-        const swingIntensity = Math.round(maxDistanceThisSwing * 10); // Convert meters to display value
+        const swingIntensity = Math.round(maxDistanceThisSwing * 10);
         if (swingIntensity > maxAcceleration) {
             maxAcceleration = swingIntensity;
             document.getElementById('maxHeight').textContent = maxAcceleration;
@@ -207,10 +257,11 @@ function handlePosition(position) {
         
         document.getElementById('swingCount').textContent = swingCount;
         
-        console.log('SWING DETECTED!', {
-            state: swingState,
+        console.log('✨ SWING DETECTED!', {
+            fromSide: lastSide,
             maxDistance: maxDistanceThisSwing.toFixed(2) + 'm',
-            intensity: swingIntensity
+            intensity: swingIntensity,
+            count: swingCount
         });
         
         // Reset for next swing
@@ -222,9 +273,10 @@ function handlePosition(position) {
         }
     }
     
-    // Update state
-    swingState = currentState;
-    lastDistanceFromCenter = distanceFromCenter;
+    // Update side tracking
+    if (currentSide !== null) {
+        lastSide = currentSide;
+    }
 }
 
 // Calculate distance between two GPS coordinates in meters
@@ -286,11 +338,14 @@ function handleMotion(event) {
 function updateTimer() {
     if (!isTracking) return;
     
-    const elapsed = Math.floor((Date.now() - startTime) / 1000);
-    const minutes = Math.floor(elapsed / 60);
-    const seconds = elapsed % 60;
-    document.querySelector('.tracking-time').textContent = 
-        `${minutes}:${seconds.toString().padStart(2, '0')}`;
+    // Only show timer after calibration
+    if (!isCalibrating && startTime) {
+        const elapsed = Math.floor((Date.now() - startTime) / 1000);
+        const minutes = Math.floor(elapsed / 60);
+        const seconds = elapsed % 60;
+        document.querySelector('.tracking-time').textContent = 
+            `${minutes}:${seconds.toString().padStart(2, '0')}`;
+    }
     
     requestAnimationFrame(updateTimer);
 }
