@@ -12,6 +12,16 @@ let sessionData = {
     maxIntensity: 0
 };
 
+// GPS-based swing detection
+let gpsWatchId = null;
+let centerPosition = null; // Calibrated center point of swing
+let positionHistory = [];
+let lastDistanceFromCenter = 0;
+let swingState = 'center'; // 'center', 'forward', 'backward'
+let maxDistanceThisSwing = 0;
+let isCalibrating = true;
+let calibrationPositions = [];
+
 // Motion detection variables - improved tracking
 let lastAcceleration = 0;
 let swingDirection = 0; // -1 for backward, 1 for forward, 0 for neutral
@@ -38,12 +48,19 @@ function showScreen(screenName) {
 
 // Start tracking
 document.getElementById('startBtn').addEventListener('click', async () => {
+    // Request motion permission
     if (typeof DeviceMotionEvent.requestPermission === 'function') {
         const permission = await DeviceMotionEvent.requestPermission();
         if (permission !== 'granted') {
             alert('Motion permission is required to track your swings!');
             return;
         }
+    }
+    
+    // Request geolocation permission
+    if (!navigator.geolocation) {
+        alert('GPS is not supported on your device!');
+        return;
     }
     
     startTracking();
@@ -56,6 +73,13 @@ function startTracking() {
     maxAcceleration = 0;
     accelerationHistory = [];
     motionHistory = [];
+    positionHistory = [];
+    centerPosition = null;
+    isCalibrating = true;
+    calibrationPositions = [];
+    swingState = 'center';
+    lastDistanceFromCenter = 0;
+    maxDistanceThisSwing = 0;
     isCalibrated = false;
     calibrationSamples = [];
     baselineAcceleration = 0;
@@ -65,15 +89,162 @@ function startTracking() {
     
     showScreen('tracking');
     
-    // Start motion listener
+    // Start GPS tracking with high accuracy
+    gpsWatchId = navigator.geolocation.watchPosition(
+        handlePosition,
+        (error) => {
+            console.error('GPS error:', error);
+        },
+        {
+            enableHighAccuracy: true,
+            maximumAge: 0,
+            timeout: 5000
+        }
+    );
+    
+    // Start motion listener (for acceleration data)
     window.addEventListener('devicemotion', handleMotion);
     
     // Update timer
     updateTimer();
 }
 
-function handleMotion(event) {
+function handlePosition(position) {
     if (!isTracking) return;
+    
+    const { latitude, longitude, accuracy } = position.coords;
+    
+    // Only use high-accuracy readings (within 20 meters)
+    if (accuracy > 20) {
+        console.log('Low GPS accuracy, skipping:', accuracy);
+        return;
+    }
+    
+    const now = Date.now();
+    
+    // Calibration phase - establish center point of swing
+    if (isCalibrating) {
+        calibrationPositions.push({ latitude, longitude, timestamp: now });
+        
+        // Calibrate for 3 seconds to get a good center point
+        if (calibrationPositions.length >= 5 && (now - calibrationPositions[0].timestamp) > 3000) {
+            // Average all calibration positions to get center
+            centerPosition = {
+                latitude: calibrationPositions.reduce((sum, p) => sum + p.latitude, 0) / calibrationPositions.length,
+                longitude: calibrationPositions.reduce((sum, p) => sum + p.longitude, 0) / calibrationPositions.length
+            };
+            isCalibrating = false;
+            console.log('Center calibrated:', centerPosition);
+        }
+        return;
+    }
+    
+    // Calculate distance from center using Haversine formula
+    const distanceFromCenter = calculateDistance(
+        centerPosition.latitude,
+        centerPosition.longitude,
+        latitude,
+        longitude
+    );
+    
+    // Store position history
+    positionHistory.push({
+        latitude,
+        longitude,
+        distanceFromCenter,
+        timestamp: now,
+        accuracy
+    });
+    
+    // Keep only last 20 positions
+    if (positionHistory.length > 20) {
+        positionHistory.shift();
+    }
+    
+    // Track maximum distance this swing (for intensity)
+    if (distanceFromCenter > maxDistanceThisSwing) {
+        maxDistanceThisSwing = distanceFromCenter;
+    }
+    
+    // Detect swing state transitions
+    const DISTANCE_THRESHOLD = 1.5; // meters - minimum distance to count as "away from center"
+    const MIN_SWING_INTERVAL = 1000; // ms - minimum time between swing counts
+    
+    const timeSinceLastSwing = now - lastPeakTime;
+    
+    // Determine current state based on distance
+    let currentState = swingState;
+    
+    if (distanceFromCenter < DISTANCE_THRESHOLD) {
+        currentState = 'center';
+    } else if (distanceFromCenter >= DISTANCE_THRESHOLD) {
+        // Determine direction based on movement trend
+        if (positionHistory.length >= 3) {
+            const recent = positionHistory.slice(-3);
+            const isMovingAway = recent[2].distanceFromCenter > recent[0].distanceFromCenter;
+            
+            if (isMovingAway && swingState === 'center') {
+                // Just left center, going forward or backward
+                currentState = lastDistanceFromCenter >= 0 ? 'forward' : 'backward';
+            }
+        }
+    }
+    
+    // Count swing when returning to center from forward or backward position
+    if (currentState === 'center' && 
+        (swingState === 'forward' || swingState === 'backward') && 
+        timeSinceLastSwing > MIN_SWING_INTERVAL) {
+        
+        swingCount++;
+        lastPeakTime = now;
+        
+        // Update max height based on how far they swung
+        const swingIntensity = Math.round(maxDistanceThisSwing * 10); // Convert meters to display value
+        if (swingIntensity > maxAcceleration) {
+            maxAcceleration = swingIntensity;
+            document.getElementById('maxHeight').textContent = maxAcceleration;
+        }
+        
+        document.getElementById('swingCount').textContent = swingCount;
+        
+        console.log('SWING DETECTED!', {
+            state: swingState,
+            maxDistance: maxDistanceThisSwing.toFixed(2) + 'm',
+            intensity: swingIntensity
+        });
+        
+        // Reset for next swing
+        maxDistanceThisSwing = 0;
+        
+        // Vibration feedback
+        if (navigator.vibrate) {
+            navigator.vibrate(50);
+        }
+    }
+    
+    // Update state
+    swingState = currentState;
+    lastDistanceFromCenter = distanceFromCenter;
+}
+
+// Calculate distance between two GPS coordinates in meters
+function calculateDistance(lat1, lon1, lat2, lon2) {
+    const R = 6371e3; // Earth's radius in meters
+    const φ1 = lat1 * Math.PI / 180;
+    const φ2 = lat2 * Math.PI / 180;
+    const Δφ = (lat2 - lat1) * Math.PI / 180;
+    const Δλ = (lon2 - lon1) * Math.PI / 180;
+
+    const a = Math.sin(Δφ/2) * Math.sin(Δφ/2) +
+              Math.cos(φ1) * Math.cos(φ2) *
+              Math.sin(Δλ/2) * Math.sin(Δλ/2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+
+    return R * c; // Distance in meters
+}
+
+function handleMotion(event) {
+    if (!isTracking || isCalibrating) return;
     
     const acc = event.accelerationIncludingGravity;
     const rotation = event.rotationRate;
@@ -84,134 +255,32 @@ function handleMotion(event) {
     const y = acc.y || 0;
     const z = acc.z || 0;
     
-    // Get rotation data (gyroscope)
-    const alpha = rotation ? (rotation.alpha || 0) : 0;
-    const beta = rotation ? (rotation.beta || 0) : 0;
-    const gamma = rotation ? (rotation.gamma || 0) : 0;
-    
     // Calculate total acceleration magnitude
     const totalAcceleration = Math.sqrt(x * x + y * y + z * z);
     
-    // Calculate rotation magnitude (angular velocity)
+    // Get rotation data
+    const alpha = rotation ? (rotation.alpha || 0) : 0;
+    const beta = rotation ? (rotation.beta || 0) : 0;
+    const gamma = rotation ? (rotation.gamma || 0) : 0;
     const rotationMagnitude = Math.sqrt(alpha * alpha + beta * beta + gamma * gamma);
     
-    // Primary swing axis - typically the beta (pitch) axis for forward/backward swing
-    const primaryAxis = beta;
-    
-    // Calibration phase - collect baseline samples when phone is still/in pocket
-    if (!isCalibrated) {
-        calibrationSamples.push({
-            acceleration: totalAcceleration,
-            rotation: rotationMagnitude
-        });
-        if (calibrationSamples.length >= 50) { // More samples for better baseline
-            baselineAcceleration = calibrationSamples.reduce((sum, s) => sum + s.acceleration, 0) / calibrationSamples.length;
-            const baselineRotation = calibrationSamples.reduce((sum, s) => sum + s.rotation, 0) / calibrationSamples.length;
-            
-            // Set noise threshold based on baseline variance
-            const variance = calibrationSamples.reduce((sum, s) => sum + Math.pow(s.acceleration - baselineAcceleration, 2), 0) / calibrationSamples.length;
-            noiseThreshold = Math.max(2.5, Math.sqrt(variance) * 3);
-            
-            isCalibrated = true;
-            console.log('Calibrated - Baseline:', baselineAcceleration, 'Noise threshold:', noiseThreshold);
-        }
-        return;
-    }
-    
-    // Calculate deviation from baseline (removes gravity/static noise)
-    const accelerationDeviation = Math.abs(totalAcceleration - baselineAcceleration);
-    
-    // Combined swing intensity
-    const swingIntensity = accelerationDeviation + (rotationMagnitude * 1.5);
-    
-    // Record motion history for analysis
+    // Store for general intensity tracking
     const now = Date.now();
     motionHistory.push({
         timestamp: now,
-        intensity: swingIntensity,
         acceleration: totalAcceleration,
-        rotation: rotationMagnitude,
-        primaryAxis: primaryAxis,
-        x, y, z,
-        alpha, beta, gamma
+        rotation: rotationMagnitude
     });
     
-    // Keep only last 3 seconds of data
-    motionHistory = motionHistory.filter(m => now - m.timestamp < 3000);
+    // Keep only last 2 seconds
+    motionHistory = motionHistory.filter(m => now - m.timestamp < 2000);
     
-    // Apply moving average filter to smooth out noise
+    // Calculate smoothed values for display purposes only
     const recentMotion = motionHistory.slice(-10);
-    const smoothedIntensity = recentMotion.reduce((sum, m) => sum + m.intensity, 0) / recentMotion.length;
-    const smoothedRotation = recentMotion.reduce((sum, m) => sum + m.rotation, 0) / recentMotion.length;
-    const smoothedPrimaryAxis = recentMotion.reduce((sum, m) => sum + m.primaryAxis, 0) / recentMotion.length;
+    const smoothedAcceleration = recentMotion.reduce((sum, m) => sum + m.acceleration, 0) / recentMotion.length;
     
-    accelerationHistory.push(smoothedIntensity);
+    accelerationHistory.push(smoothedAcceleration);
     if (accelerationHistory.length > 30) accelerationHistory.shift();
-    
-    // Detect swing direction based on primary axis (beta - forward/backward tilt)
-    let currentDirection = 0;
-    if (smoothedPrimaryAxis > 10) currentDirection = 1; // Forward swing
-    else if (smoothedPrimaryAxis < -10) currentDirection = -1; // Backward swing
-    
-    // Detect direction reversal (the key to detecting a real swing!)
-    const directionChanged = currentDirection !== 0 && 
-                            lastSwingDirection !== 0 && 
-                            currentDirection !== lastSwingDirection;
-    
-    // Calculate intensity trend (increasing or decreasing)
-    const recentIntensities = motionHistory.slice(-15).map(m => m.intensity);
-    const isIntensityIncreasing = recentIntensities.length >= 10 && 
-                                  recentIntensities.slice(-5).reduce((a,b) => a+b, 0) > 
-                                  recentIntensities.slice(0, 5).reduce((a,b) => a+b, 0);
-    
-    const timeSinceLastSwing = now - lastPeakTime;
-    
-    // A VALID SWING requires ALL of these conditions:
-    // 1. Direction change detected (pendulum motion)
-    // 2. High rotation velocity (>4 rad/s indicates real swinging motion)
-    // 3. High smoothed intensity (>8 after filtering, well above noise)
-    // 4. At least 700ms since last swing (realistic swing period)
-    // 5. Intensity must be increasing at the peak (rules out trailing motion)
-    const isValidSwing = directionChanged &&
-                        smoothedRotation > 4.0 &&
-                        smoothedIntensity > 8 &&
-                        timeSinceLastSwing > 700 &&
-                        isIntensityIncreasing;
-    
-    if (isValidSwing) {
-        swingCount++;
-        lastPeakTime = now;
-        lastSwingDirection = currentDirection;
-        document.getElementById('swingCount').textContent = swingCount;
-        
-        console.log('SWING DETECTED!', {
-            direction: currentDirection,
-            rotation: smoothedRotation.toFixed(2),
-            intensity: smoothedIntensity.toFixed(2),
-            timeSince: timeSinceLastSwing
-        });
-        
-        // Trigger vibration feedback
-        if (navigator.vibrate) {
-            navigator.vibrate(50);
-        }
-    }
-    
-    // Update direction tracking
-    if (currentDirection !== 0) {
-        lastSwingDirection = currentDirection;
-    }
-    
-    // Track max intensity (only when moving significantly)
-    if (smoothedIntensity > noiseThreshold) {
-        const displayIntensity = Math.round(smoothedIntensity);
-        if (displayIntensity > maxAcceleration) {
-            maxAcceleration = displayIntensity;
-            document.getElementById('maxHeight').textContent = maxAcceleration;
-        }
-    }
-    
-    lastAcceleration = smoothedIntensity;
 }
 
 function updateTimer() {
@@ -234,6 +303,12 @@ document.getElementById('stopBtn').addEventListener('click', () => {
 function stopTracking() {
     isTracking = false;
     window.removeEventListener('devicemotion', handleMotion);
+    
+    // Stop GPS tracking
+    if (gpsWatchId !== null) {
+        navigator.geolocation.clearWatch(gpsWatchId);
+        gpsWatchId = null;
+    }
     
     // Calculate session stats
     const duration = Math.floor((Date.now() - startTime) / 1000);
