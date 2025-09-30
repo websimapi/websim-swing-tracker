@@ -22,9 +22,11 @@ let isCalibrating = true;
 let calibrationPositions = [];
 let calibrationStartTime = null;
 const CALIBRATION_DURATION = 5000; // 5 seconds of staying still
-const CALIBRATION_STABILITY_THRESHOLD = 1.0; // meters - must stay within this radius
-const SWING_THRESHOLD = 2.5; // meters - must move this far from center to count
-const CENTER_THRESHOLD = 1.5; // meters - this close counts as "at center"
+const CALIBRATION_STABILITY_THRESHOLD = 2.0; // meters - must stay within this radius
+const SWING_THRESHOLD = 3.0; // meters - must move this far from center to count
+const CENTER_THRESHOLD = 2.0; // meters - this close counts as "at center"
+const MIN_SWING_INTERVAL = 1000; // ms between swings
+const MIN_VELOCITY = 0.5; // m/s - minimum velocity to count as movement
 
 // Motion detection variables - improved tracking
 let lastAcceleration = 0;
@@ -37,6 +39,9 @@ let isCalibrated = false;
 let lastSwingDirection = 0; // Track the last detected swing direction
 let motionHistory = []; // Store detailed motion data for analysis
 let noiseThreshold = 2.5; // Minimum intensity to consider as intentional motion
+let movementPhase = 'unknown'; // 'approaching_center', 'at_center', 'leaving_center', 'away'
+let lastCenterCrossing = 0;
+let velocityHistory = [];
 
 // Screen management
 const screens = {
@@ -119,8 +124,8 @@ function handlePosition(position) {
     
     const { latitude, longitude, accuracy } = position.coords;
     
-    // Only use high-accuracy readings (within 15 meters)
-    if (accuracy > 15) {
+    // Only use high-accuracy readings (within 20 meters)
+    if (accuracy > 20) {
         console.log('Low GPS accuracy, skipping:', accuracy);
         return;
     }
@@ -132,7 +137,7 @@ function handlePosition(position) {
         calibrationPositions.push({ latitude, longitude, timestamp: now });
         
         // Check if we have enough samples
-        if (calibrationPositions.length >= 3) {
+        if (calibrationPositions.length >= 5) {
             // Calculate if all positions are stable (close together)
             const avgLat = calibrationPositions.reduce((sum, p) => sum + p.latitude, 0) / calibrationPositions.length;
             const avgLon = calibrationPositions.reduce((sum, p) => sum + p.longitude, 0) / calibrationPositions.length;
@@ -164,6 +169,8 @@ function handlePosition(position) {
                     isCalibrating = false;
                     startTime = now; // Start timing now
                     lastSide = null;
+                    movementPhase = 'unknown';
+                    lastCenterCrossing = now;
                     
                     // Update UI
                     document.querySelector('.tracking-container h2').textContent = 'Tracking...';
@@ -179,7 +186,7 @@ function handlePosition(position) {
             } else {
                 // Not stable, reset calibration
                 calibrationStartTime = null;
-                calibrationPositions = calibrationPositions.slice(-3); // Keep only recent positions
+                calibrationPositions = calibrationPositions.slice(-5); // Keep only recent positions
                 document.querySelector('.tracking-time').textContent = 'Keep still...';
             }
         }
@@ -194,88 +201,136 @@ function handlePosition(position) {
         longitude
     );
     
-    // Store position history
+    // Calculate velocity if we have previous position
+    let velocity = 0;
+    let velocityVector = { lat: 0, lon: 0 };
+    let isMovingTowardCenter = false;
+    
+    if (positionHistory.length > 0) {
+        const prev = positionHistory[positionHistory.length - 1];
+        const timeDiff = (now - prev.timestamp) / 1000; // seconds
+        
+        if (timeDiff > 0) {
+            const latDiff = latitude - prev.latitude;
+            const lonDiff = longitude - prev.longitude;
+            const distance = calculateDistance(prev.latitude, prev.longitude, latitude, longitude);
+            velocity = distance / timeDiff; // m/s
+            
+            // Calculate direction vector toward/away from center
+            const centerLatDiff = centerPosition.latitude - latitude;
+            const centerLonDiff = centerPosition.longitude - longitude;
+            const prevCenterLatDiff = centerPosition.latitude - prev.latitude;
+            const prevCenterLonDiff = centerPosition.longitude - prev.longitude;
+            
+            const prevDistanceFromCenter = prev.distanceFromCenter;
+            isMovingTowardCenter = distanceFromCenter < prevDistanceFromCenter;
+            
+            velocityVector = { lat: latDiff / timeDiff, lon: lonDiff / timeDiff };
+        }
+    }
+    
+    // Store position history with velocity
     positionHistory.push({
         latitude,
         longitude,
         distanceFromCenter,
         timestamp: now,
-        accuracy
+        accuracy,
+        velocity,
+        isMovingTowardCenter
     });
     
-    // Keep only last 20 positions
-    if (positionHistory.length > 20) {
+    // Keep only last 30 positions (about 15 seconds of data)
+    if (positionHistory.length > 30) {
         positionHistory.shift();
     }
+    
+    velocityHistory.push({ velocity, timestamp: now });
+    if (velocityHistory.length > 20) velocityHistory.shift();
     
     // Track maximum distance this swing (for intensity)
     if (distanceFromCenter > maxDistanceThisSwing) {
         maxDistanceThisSwing = distanceFromCenter;
     }
     
-    // Determine which side of center we're on
-    let currentSide = null;
+    // Determine movement phase and detect center crossings
+    const prevPhase = movementPhase;
     
-    if (distanceFromCenter >= CENTER_THRESHOLD) {
-        // We're away from center - determine which side
-        // Use velocity/direction to determine side
-        if (positionHistory.length >= 2) {
-            const prev = positionHistory[positionHistory.length - 2];
-            const latDiff = latitude - centerPosition.latitude;
-            const lonDiff = longitude - centerPosition.longitude;
+    if (distanceFromCenter <= CENTER_THRESHOLD) {
+        movementPhase = 'at_center';
+    } else if (isMovingTowardCenter) {
+        movementPhase = 'approaching_center';
+    } else {
+        movementPhase = 'leaving_center';
+    }
+    
+    // Detect center crossing: was approaching/at center, now leaving, with sufficient velocity
+    const timeSinceLastCrossing = now - lastCenterCrossing;
+    const avgVelocity = velocityHistory.slice(-5).reduce((sum, v) => sum + v.velocity, 0) / Math.min(5, velocityHistory.length);
+    
+    // Get recent motion intensity from accelerometer
+    const recentMotion = motionHistory.slice(-10);
+    const avgMotionIntensity = recentMotion.length > 0 
+        ? recentMotion.reduce((sum, m) => sum + m.acceleration, 0) / recentMotion.length 
+        : 0;
+    
+    // Conditions for a valid swing:
+    // 1. We were at/approaching center and now we're leaving
+    // 2. Enough time has passed since last crossing
+    // 3. We've moved far enough away from center during this swing
+    // 4. We have sufficient velocity (not just drifting)
+    // 5. Accelerometer confirms we're in motion
+    const wasNearCenter = prevPhase === 'at_center' || prevPhase === 'approaching_center';
+    const nowLeavingCenter = movementPhase === 'leaving_center';
+    const enoughTimePassed = timeSinceLastCrossing > MIN_SWING_INTERVAL;
+    const movedFarEnough = maxDistanceThisSwing >= SWING_THRESHOLD;
+    const sufficientVelocity = avgVelocity > MIN_VELOCITY;
+    const motionDetected = avgMotionIntensity > (baselineAcceleration + noiseThreshold);
+    
+    console.log('📊 State:', {
+        phase: movementPhase,
+        dist: distanceFromCenter.toFixed(2),
+        vel: avgVelocity.toFixed(2),
+        maxDist: maxDistanceThisSwing.toFixed(2),
+        motion: avgMotionIntensity.toFixed(2),
+        timeSince: timeSinceLastCrossing
+    });
+    
+    if (wasNearCenter && nowLeavingCenter && enoughTimePassed && movedFarEnough && sufficientVelocity) {
+        // Additional validation: check if this is a real swing arc
+        // Look at position history to confirm we went out and came back
+        const recentPositions = positionHistory.slice(-10);
+        const hadDistanceVariation = recentPositions.some(p => p.distanceFromCenter > SWING_THRESHOLD);
+        
+        if (hadDistanceVariation || swingCount === 0) { // Always count first swing
+            swingCount++;
+            lastCenterCrossing = now;
             
-            // Simple side determination based on dominant direction
-            if (Math.abs(latDiff) > Math.abs(lonDiff)) {
-                currentSide = latDiff > 0 ? 'north' : 'south';
-            } else {
-                currentSide = lonDiff > 0 ? 'east' : 'west';
+            // Update max height based on how far they swung
+            const swingIntensity = Math.round(maxDistanceThisSwing * 10);
+            if (swingIntensity > maxAcceleration) {
+                maxAcceleration = swingIntensity;
+                document.getElementById('maxHeight').textContent = maxAcceleration;
+            }
+            
+            document.getElementById('swingCount').textContent = swingCount;
+            
+            console.log('✨ SWING DETECTED!', {
+                count: swingCount,
+                maxDistance: maxDistanceThisSwing.toFixed(2) + 'm',
+                avgVelocity: avgVelocity.toFixed(2) + 'm/s',
+                intensity: swingIntensity,
+                motion: avgMotionIntensity.toFixed(2)
+            });
+            
+            // Reset for next swing
+            maxDistanceThisSwing = 0;
+            
+            // Vibration feedback
+            if (navigator.vibrate) {
+                navigator.vibrate(50);
             }
         }
-    }
-    
-    // Count swing when:
-    // 1. We were on one side (away from center)
-    // 2. We moved through center (close to center now)
-    // 3. We moved far enough away to count as a real swing
-    const MIN_SWING_INTERVAL = 800; // ms
-    const timeSinceLastSwing = now - lastPeakTime;
-    
-    if (lastSide !== null && // We were away from center
-        currentSide === null && // We're now at center
-        maxDistanceThisSwing >= SWING_THRESHOLD && // We moved far enough
-        timeSinceLastSwing > MIN_SWING_INTERVAL) { // Enough time has passed
-        
-        swingCount++;
-        lastPeakTime = now;
-        
-        // Update max height based on how far they swung
-        const swingIntensity = Math.round(maxDistanceThisSwing * 10);
-        if (swingIntensity > maxAcceleration) {
-            maxAcceleration = swingIntensity;
-            document.getElementById('maxHeight').textContent = maxAcceleration;
-        }
-        
-        document.getElementById('swingCount').textContent = swingCount;
-        
-        console.log('✨ SWING DETECTED!', {
-            fromSide: lastSide,
-            maxDistance: maxDistanceThisSwing.toFixed(2) + 'm',
-            intensity: swingIntensity,
-            count: swingCount
-        });
-        
-        // Reset for next swing
-        maxDistanceThisSwing = 0;
-        
-        // Vibration feedback
-        if (navigator.vibrate) {
-            navigator.vibrate(50);
-        }
-    }
-    
-    // Update side tracking
-    if (currentSide !== null) {
-        lastSide = currentSide;
     }
 }
 
@@ -296,7 +351,7 @@ function calculateDistance(lat1, lon1, lat2, lon2) {
 }
 
 function handleMotion(event) {
-    if (!isTracking || isCalibrating) return;
+    if (!isTracking) return;
     
     const acc = event.accelerationIncludingGravity;
     const rotation = event.rotationRate;
@@ -326,6 +381,12 @@ function handleMotion(event) {
     
     // Keep only last 2 seconds
     motionHistory = motionHistory.filter(m => now - m.timestamp < 2000);
+    
+    // Calculate baseline acceleration during calibration or when still
+    if (isCalibrating && motionHistory.length > 10) {
+        const recent = motionHistory.slice(-10);
+        baselineAcceleration = recent.reduce((sum, m) => sum + m.acceleration, 0) / recent.length;
+    }
     
     // Calculate smoothed values for display purposes only
     const recentMotion = motionHistory.slice(-10);
