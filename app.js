@@ -16,6 +16,7 @@ let lastMotionTime = Date.now();
 const SMOOTHING_FACTOR = 0.3;
 const DIRECTION_CHANGE_THRESHOLD = 2.0; // m/s² - increased from 1.5 to require stronger movement
 const NOISE_FILTER = 0.5; // Ignore tiny movements
+const VELOCITY_THRESHOLD = 0.2; // Below this, velocity is considered 0
 let lastSwingTime = 0;
 const MIN_SWING_INTERVAL = 600; // ms - increased from 300 to 600 to prevent double-counting
 let peakAcceleration = 0; // Track peak of current swing arc
@@ -94,7 +95,7 @@ function handleMotion(event) {
     
     // Calculate time delta
     const now = Date.now();
-    const dt = (now - lastMotionTime) / 1000; // Convert to seconds
+    const dt = Math.min((now - lastMotionTime) / 1000, 0.1); // Cap dt to prevent huge jumps
     lastMotionTime = now;
     
     // Use Y-axis as primary swing direction (forward/backward on swing)
@@ -112,18 +113,25 @@ function handleMotion(event) {
     }
     
     // Calculate velocity: v = v0 + a*dt
-    // Apply decay to velocity to simulate friction/air resistance
-    const VELOCITY_DECAY = 0.95;
-    currentVelocity = (currentVelocity * VELOCITY_DECAY) + (currentAcceleration * dt);
+    // Only integrate acceleration if it's significant
+    if (Math.abs(currentAcceleration) > NOISE_FILTER) {
+        currentVelocity = currentVelocity + (currentAcceleration * dt);
+    }
     
-    // If very small velocity, set to 0
-    if (Math.abs(currentVelocity) < 0.1) {
+    // Apply stronger decay to velocity to simulate friction/air resistance
+    const VELOCITY_DECAY = 0.92;
+    currentVelocity = currentVelocity * VELOCITY_DECAY;
+    
+    // If velocity is very small, snap to 0
+    if (Math.abs(currentVelocity) < VELOCITY_THRESHOLD) {
         currentVelocity = 0;
     }
     
-    // Store velocity for averaging
-    velocityHistory.push(Math.abs(currentVelocity));
-    if (velocityHistory.length > 50) velocityHistory.shift();
+    // Only store non-zero velocities for averaging (to get meaningful average speed)
+    if (Math.abs(currentVelocity) > VELOCITY_THRESHOLD) {
+        velocityHistory.push(Math.abs(currentVelocity));
+        if (velocityHistory.length > 50) velocityHistory.shift();
+    }
     
     // Track peaks and valleys in the acceleration arc
     if (currentAcceleration > peakAcceleration) {
@@ -223,7 +231,7 @@ function updateLiveStats() {
     const speedMps = Math.abs(currentVelocity);
     let speedDisplay;
     
-    if (speedMps < 0.1) {
+    if (speedMps < VELOCITY_THRESHOLD) {
         speedDisplay = '0';
     } else if (isUS) {
         // Convert to mph: 1 m/s = 2.23694 mph
@@ -236,20 +244,22 @@ function updateLiveStats() {
     }
     
     const speedUnit = isUS ? ' mph' : ' kph';
-    document.getElementById('currentSpeed').textContent = speedDisplay + (speedMps < 0.1 ? '' : speedUnit);
+    document.getElementById('currentSpeed').textContent = speedDisplay + (speedMps < VELOCITY_THRESHOLD ? '' : speedUnit);
     
-    // Average speed
-    const avgVelocity = velocityHistory.length > 0 
-        ? velocityHistory.reduce((a, b) => a + b, 0) / velocityHistory.length 
-        : 0;
-    
-    let avgSpeedDisplay;
-    if (isUS) {
-        avgSpeedDisplay = (avgVelocity * 2.23694).toFixed(1);
+    // Average speed - only from non-zero velocities
+    let avgSpeedDisplay = '0';
+    if (velocityHistory.length > 0) {
+        const avgVelocity = velocityHistory.reduce((a, b) => a + b, 0) / velocityHistory.length;
+        
+        if (isUS) {
+            avgSpeedDisplay = (avgVelocity * 2.23694).toFixed(1);
+        } else {
+            avgSpeedDisplay = (avgVelocity * 3.6).toFixed(1);
+        }
+        document.getElementById('avgSpeedLive').textContent = avgSpeedDisplay + speedUnit;
     } else {
-        avgSpeedDisplay = (avgVelocity * 3.6).toFixed(1);
+        document.getElementById('avgSpeedLive').textContent = '0';
     }
-    document.getElementById('avgSpeedLive').textContent = avgSpeedDisplay + speedUnit;
     
     // Peak intensity
     document.getElementById('peakIntensity').textContent = Math.round(maxIntensity * 10);
@@ -283,17 +293,25 @@ function stopTracking() {
     
     // Calculate session stats
     const duration = Math.floor((Date.now() - startTime) / 1000);
-    const avgVelocity = velocityHistory.reduce((a, b) => a + b, 0) / velocityHistory.length || 0;
     
-    // Determine locale for speed units
-    const locale = navigator.language || 'en-US';
-    const isUS = locale.startsWith('en-US') || locale.startsWith('en-us');
-    
-    let avgSpeed;
-    if (isUS) {
-        avgSpeed = (avgVelocity * 2.23694).toFixed(1) + ' mph';
+    // Calculate average from stored velocities (already filtered for non-zero)
+    let avgSpeed = '0';
+    if (velocityHistory.length > 0) {
+        const avgVelocity = velocityHistory.reduce((a, b) => a + b, 0) / velocityHistory.length;
+        
+        // Determine locale for speed units
+        const locale = navigator.language || 'en-US';
+        const isUS = locale.startsWith('en-US') || locale.startsWith('en-us');
+        
+        if (isUS) {
+            avgSpeed = (avgVelocity * 2.23694).toFixed(1) + ' mph';
+        } else {
+            avgSpeed = (avgVelocity * 3.6).toFixed(1) + ' kph';
+        }
     } else {
-        avgSpeed = (avgVelocity * 3.6).toFixed(1) + ' kph';
+        const locale = navigator.language || 'en-US';
+        const isUS = locale.startsWith('en-US') || locale.startsWith('en-us');
+        avgSpeed = '0' + (isUS ? ' mph' : ' kph');
     }
     
     sessionData = {
