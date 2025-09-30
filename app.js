@@ -4,6 +4,7 @@ let startTime = null;
 let swingCount = 0;
 let maxIntensity = 0;
 let maxHeight = 0; // Actual height in meters
+let sessionData = {}; // Store session results
 
 // Simple accelerometer-based detection
 let lastAccelerationDirection = 0; // -1, 0, or 1
