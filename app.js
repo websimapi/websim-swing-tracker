@@ -20,6 +20,9 @@ let isInSwing = false;
 let baselineAcceleration = 0;
 let calibrationSamples = [];
 let isCalibrated = false;
+let lastSwingDirection = 0; // Track the last detected swing direction
+let motionHistory = []; // Store detailed motion data for analysis
+let noiseThreshold = 2.5; // Minimum intensity to consider as intentional motion
 
 // Screen management
 const screens = {
@@ -52,10 +55,13 @@ function startTracking() {
     swingCount = 0;
     maxAcceleration = 0;
     accelerationHistory = [];
+    motionHistory = [];
     isCalibrated = false;
     calibrationSamples = [];
     baselineAcceleration = 0;
-    lastPeakTime = Date.now(); // Set initial time to prevent immediate counting
+    lastPeakTime = Date.now();
+    lastSwingDirection = 0;
+    noiseThreshold = 2.5;
     
     showScreen('tracking');
     
@@ -89,13 +95,25 @@ function handleMotion(event) {
     // Calculate rotation magnitude (angular velocity)
     const rotationMagnitude = Math.sqrt(alpha * alpha + beta * beta + gamma * gamma);
     
+    // Primary swing axis - typically the beta (pitch) axis for forward/backward swing
+    const primaryAxis = beta;
+    
     // Calibration phase - collect baseline samples when phone is still/in pocket
     if (!isCalibrated) {
-        calibrationSamples.push(totalAcceleration);
-        if (calibrationSamples.length >= 30) {
-            baselineAcceleration = calibrationSamples.reduce((a, b) => a + b, 0) / calibrationSamples.length;
+        calibrationSamples.push({
+            acceleration: totalAcceleration,
+            rotation: rotationMagnitude
+        });
+        if (calibrationSamples.length >= 50) { // More samples for better baseline
+            baselineAcceleration = calibrationSamples.reduce((sum, s) => sum + s.acceleration, 0) / calibrationSamples.length;
+            const baselineRotation = calibrationSamples.reduce((sum, s) => sum + s.rotation, 0) / calibrationSamples.length;
+            
+            // Set noise threshold based on baseline variance
+            const variance = calibrationSamples.reduce((sum, s) => sum + Math.pow(s.acceleration - baselineAcceleration, 2), 0) / calibrationSamples.length;
+            noiseThreshold = Math.max(2.5, Math.sqrt(variance) * 3);
+            
             isCalibrated = true;
-            console.log('Calibrated baseline:', baselineAcceleration);
+            console.log('Calibrated - Baseline:', baselineAcceleration, 'Noise threshold:', noiseThreshold);
         }
         return;
     }
@@ -103,74 +121,97 @@ function handleMotion(event) {
     // Calculate deviation from baseline (removes gravity/static noise)
     const accelerationDeviation = Math.abs(totalAcceleration - baselineAcceleration);
     
-    // Combined swing intensity (acceleration deviation + rotation)
-    const swingIntensity = accelerationDeviation + (rotationMagnitude * 2);
+    // Combined swing intensity
+    const swingIntensity = accelerationDeviation + (rotationMagnitude * 1.5);
     
-    accelerationHistory.push(swingIntensity);
-    if (accelerationHistory.length > 20) accelerationHistory.shift();
-    
-    // Detect swing peaks using derivative and threshold
-    const accelerationChange = swingIntensity - lastAcceleration;
-    peakDetectionWindow.push({ 
-        intensity: swingIntensity, 
-        change: accelerationChange, 
-        rotation: rotationMagnitude,
-        timestamp: Date.now()
-    });
-    if (peakDetectionWindow.length > 7) peakDetectionWindow.shift();
-    
+    // Record motion history for analysis
     const now = Date.now();
+    motionHistory.push({
+        timestamp: now,
+        intensity: swingIntensity,
+        acceleration: totalAcceleration,
+        rotation: rotationMagnitude,
+        primaryAxis: primaryAxis,
+        x, y, z,
+        alpha, beta, gamma
+    });
     
-    // Detect swing direction change (peak detection)
-    if (peakDetectionWindow.length >= 7) {
-        const recent = peakDetectionWindow.slice(-5);
-        const avgIntensity = recent.reduce((sum, d) => sum + d.intensity, 0) / recent.length;
-        const avgRotation = recent.reduce((sum, d) => sum + d.rotation, 0) / recent.length;
+    // Keep only last 3 seconds of data
+    motionHistory = motionHistory.filter(m => now - m.timestamp < 3000);
+    
+    // Apply moving average filter to smooth out noise
+    const recentMotion = motionHistory.slice(-10);
+    const smoothedIntensity = recentMotion.reduce((sum, m) => sum + m.intensity, 0) / recentMotion.length;
+    const smoothedRotation = recentMotion.reduce((sum, m) => sum + m.rotation, 0) / recentMotion.length;
+    const smoothedPrimaryAxis = recentMotion.reduce((sum, m) => sum + m.primaryAxis, 0) / recentMotion.length;
+    
+    accelerationHistory.push(smoothedIntensity);
+    if (accelerationHistory.length > 30) accelerationHistory.shift();
+    
+    // Detect swing direction based on primary axis (beta - forward/backward tilt)
+    let currentDirection = 0;
+    if (smoothedPrimaryAxis > 10) currentDirection = 1; // Forward swing
+    else if (smoothedPrimaryAxis < -10) currentDirection = -1; // Backward swing
+    
+    // Detect direction reversal (the key to detecting a real swing!)
+    const directionChanged = currentDirection !== 0 && 
+                            lastSwingDirection !== 0 && 
+                            currentDirection !== lastSwingDirection;
+    
+    // Calculate intensity trend (increasing or decreasing)
+    const recentIntensities = motionHistory.slice(-15).map(m => m.intensity);
+    const isIntensityIncreasing = recentIntensities.length >= 10 && 
+                                  recentIntensities.slice(-5).reduce((a,b) => a+b, 0) > 
+                                  recentIntensities.slice(0, 5).reduce((a,b) => a+b, 0);
+    
+    const timeSinceLastSwing = now - lastPeakTime;
+    
+    // A VALID SWING requires ALL of these conditions:
+    // 1. Direction change detected (pendulum motion)
+    // 2. High rotation velocity (>4 rad/s indicates real swinging motion)
+    // 3. High smoothed intensity (>8 after filtering, well above noise)
+    // 4. At least 700ms since last swing (realistic swing period)
+    // 5. Intensity must be increasing at the peak (rules out trailing motion)
+    const isValidSwing = directionChanged &&
+                        smoothedRotation > 4.0 &&
+                        smoothedIntensity > 8 &&
+                        timeSinceLastSwing > 700 &&
+                        isIntensityIncreasing;
+    
+    if (isValidSwing) {
+        swingCount++;
+        lastPeakTime = now;
+        lastSwingDirection = currentDirection;
+        document.getElementById('swingCount').textContent = swingCount;
         
-        // Find if there's a clear peak in the middle of our window
-        const middle = recent[2];
-        const isPeak = middle.intensity > recent[0].intensity && 
-                       middle.intensity > recent[1].intensity &&
-                       middle.intensity > recent[3].intensity &&
-                       middle.intensity > recent[4].intensity;
+        console.log('SWING DETECTED!', {
+            direction: currentDirection,
+            rotation: smoothedRotation.toFixed(2),
+            intensity: smoothedIntensity.toFixed(2),
+            timeSince: timeSinceLastSwing
+        });
         
-        // A swing is detected when:
-        // 1. Clear peak detected in the middle of window
-        // 2. Significant rotation is present (>2.5 rad/s)
-        // 3. High enough intensity deviation from baseline (>5)
-        // 4. At least 800ms has passed since last swing (realistic swing period)
-        const timeSinceLastSwing = now - lastPeakTime;
-        
-        if (isPeak && 
-            avgRotation > 2.5 && 
-            middle.intensity > 5 && 
-            timeSinceLastSwing > 800) {
-            
-            swingCount++;
-            lastPeakTime = now;
-            isInSwing = true;
-            document.getElementById('swingCount').textContent = swingCount;
-            
-            // Trigger a small vibration feedback if available
-            if (navigator.vibrate) {
-                navigator.vibrate(50);
-            }
-        }
-        
-        // Reset swing state when intensity drops
-        if (avgIntensity < 3 && timeSinceLastSwing > 1000) {
-            isInSwing = false;
+        // Trigger vibration feedback
+        if (navigator.vibrate) {
+            navigator.vibrate(50);
         }
     }
     
-    // Track max intensity (height indicator) - only after calibration
-    const displayIntensity = swingIntensity;
-    if (displayIntensity > maxAcceleration) {
-        maxAcceleration = displayIntensity;
-        document.getElementById('maxHeight').textContent = Math.round(maxAcceleration);
+    // Update direction tracking
+    if (currentDirection !== 0) {
+        lastSwingDirection = currentDirection;
     }
     
-    lastAcceleration = swingIntensity;
+    // Track max intensity (only when moving significantly)
+    if (smoothedIntensity > noiseThreshold) {
+        const displayIntensity = Math.round(smoothedIntensity);
+        if (displayIntensity > maxAcceleration) {
+            maxAcceleration = displayIntensity;
+            document.getElementById('maxHeight').textContent = maxAcceleration;
+        }
+    }
+    
+    lastAcceleration = smoothedIntensity;
 }
 
 function updateTimer() {
