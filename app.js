@@ -141,9 +141,6 @@ function handleMotion(event) {
         currentDirection = -1;
     }
     
-    // Detect direction change (swing!)
-    const now = Date.now();
-    
     // Calculate the arc magnitude (how far did we swing?)
     const arcMagnitude = Math.abs(peakAcceleration - valleyAcceleration);
     
