@@ -12,9 +12,11 @@ let sessionData = {
     maxIntensity: 0
 };
 
-// Motion detection variables
-let lastX = 0, lastY = 0, lastZ = 0;
-let motionThreshold = 15;
+// Motion detection variables - improved tracking
+let lastAcceleration = 0;
+let swingDirection = 0; // -1 for backward, 1 for forward, 0 for neutral
+let peakDetectionWindow = [];
+let isInSwing = false;
 
 // Screen management
 const screens = {
@@ -61,39 +63,75 @@ function handleMotion(event) {
     if (!isTracking) return;
     
     const acc = event.accelerationIncludingGravity;
+    const rotation = event.rotationRate;
+    
     if (!acc) return;
     
     const x = acc.x || 0;
     const y = acc.y || 0;
     const z = acc.z || 0;
     
-    // Calculate acceleration magnitude
-    const deltaX = x - lastX;
-    const deltaY = y - lastY;
-    const deltaZ = z - lastZ;
+    // Get rotation data (gyroscope)
+    const alpha = rotation ? (rotation.alpha || 0) : 0;
+    const beta = rotation ? (rotation.beta || 0) : 0;
+    const gamma = rotation ? (rotation.gamma || 0) : 0;
     
-    const acceleration = Math.sqrt(deltaX * deltaX + deltaY * deltaY + deltaZ * deltaZ);
+    // Calculate total acceleration magnitude
+    const totalAcceleration = Math.sqrt(x * x + y * y + z * z);
     
-    accelerationHistory.push(acceleration);
-    if (accelerationHistory.length > 10) accelerationHistory.shift();
+    // Calculate rotation magnitude (angular velocity)
+    const rotationMagnitude = Math.sqrt(alpha * alpha + beta * beta + gamma * gamma);
     
-    // Detect swing peaks
+    // Combined swing intensity (acceleration + rotation)
+    const swingIntensity = totalAcceleration + (rotationMagnitude * 2);
+    
+    accelerationHistory.push(swingIntensity);
+    if (accelerationHistory.length > 20) accelerationHistory.shift();
+    
+    // Detect swing peaks using derivative and threshold
+    const accelerationChange = swingIntensity - lastAcceleration;
+    peakDetectionWindow.push({ intensity: swingIntensity, change: accelerationChange, rotation: rotationMagnitude });
+    if (peakDetectionWindow.length > 5) peakDetectionWindow.shift();
+    
     const now = Date.now();
-    if (acceleration > motionThreshold && now - lastPeakTime > 500) {
-        swingCount++;
-        lastPeakTime = now;
-        document.getElementById('swingCount').textContent = swingCount;
+    
+    // Detect swing direction change (peak detection)
+    if (peakDetectionWindow.length >= 5) {
+        const recent = peakDetectionWindow.slice(-3);
+        const avgIntensity = recent.reduce((sum, d) => sum + d.intensity, 0) / recent.length;
+        const avgRotation = recent.reduce((sum, d) => sum + d.rotation, 0) / recent.length;
+        
+        // A swing is detected when:
+        // 1. High combined intensity (acceleration + rotation)
+        // 2. Significant rotation is present
+        // 3. Enough time has passed since last swing
+        if (avgIntensity > 12 && avgRotation > 1.5 && now - lastPeakTime > 600) {
+            // Check if we're at a direction change (peak or trough)
+            const isDirectionChange = recent[1].change > 0 && recent[2].change < 0;
+            
+            if (isDirectionChange || (!isInSwing && avgIntensity > 15)) {
+                swingCount++;
+                lastPeakTime = now;
+                isInSwing = true;
+                document.getElementById('swingCount').textContent = swingCount;
+                
+                // Trigger a small vibration feedback if available
+                if (navigator.vibrate) {
+                    navigator.vibrate(50);
+                }
+            }
+        } else if (avgIntensity < 8) {
+            isInSwing = false;
+        }
     }
     
-    // Track max acceleration
-    if (acceleration > maxAcceleration) {
-        maxAcceleration = acceleration;
+    // Track max intensity (height indicator)
+    if (swingIntensity > maxAcceleration) {
+        maxAcceleration = swingIntensity;
         document.getElementById('maxHeight').textContent = Math.round(maxAcceleration);
     }
     
-    lastX = x;
-    lastY = y;
-    lastZ = z;
+    lastAcceleration = swingIntensity;
 }
 
 function updateTimer() {
@@ -194,4 +232,3 @@ async function generateAchievement() {
 document.getElementById('restartBtn').addEventListener('click', () => {
     showScreen('start');
 });
-
