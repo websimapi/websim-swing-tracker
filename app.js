@@ -15,14 +15,14 @@ let currentVelocity = 0; // Track velocity in m/s
 let velocityHistory = [];
 let lastMotionTime = Date.now();
 const SMOOTHING_FACTOR = 0.3;
-const DIRECTION_CHANGE_THRESHOLD = 2.0; // m/s² - increased from 1.5 to require stronger movement
-const NOISE_FILTER = 0.5; // Ignore tiny movements
-const VELOCITY_THRESHOLD = 0.2; // Below this, velocity is considered 0
+const DIRECTION_CHANGE_THRESHOLD = 1.0; // m/s² - reduced from 2.0 to 1.0 for more sensitivity
+const NOISE_FILTER = 0.3; // Reduced from 0.5 to 0.3 to detect gentler movements
+const VELOCITY_THRESHOLD = 0.15; // Reduced from 0.2 to 0.15
 let lastSwingTime = 0;
-const MIN_SWING_INTERVAL = 600; // ms - increased from 300 to 600 to prevent double-counting
+const MIN_SWING_INTERVAL = 400; // ms - reduced from 600 to 400 for faster detection
 let peakAcceleration = 0; // Track peak of current swing arc
 let valleyAcceleration = 0; // Track valley of current swing arc
-const PEAK_THRESHOLD = 3.0; // Must reach this intensity before direction change counts
+const PEAK_THRESHOLD = 1.5; // Reduced from 3.0 to 1.5 to detect smaller arcs
 
 // Screen management
 const screens = {
