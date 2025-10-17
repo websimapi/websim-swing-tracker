@@ -1,28 +1,50 @@
-// Swing tracking state - SIMPLIFIED
+// Swing tracking state - ENHANCED WITH GPS AND ARC ANALYSIS
 let isTracking = false;
 let startTime = null;
 let swingCount = 0;
 let maxIntensity = 0;
-let maxHeight = 0; // Actual height in meters
-let sessionData = {}; // Store session results
+let maxHeight = 0;
+let sessionData = {};
 
-// Simple accelerometer-based detection
-let lastAccelerationDirection = 0; // -1, 0, or 1
+// GPS and position tracking
+let gpsWatchId = null;
+let baselinePosition = null; // Calibrated starting position
+let positionHistory = [];
+let validPositions = []; // GPS positions after outlier filtering
+const MAX_POSITION_HISTORY = 20;
+const GPS_OUTLIER_THRESHOLD = 10; // meters - positions beyond this are likely errors
+const GPS_ACCURACY_THRESHOLD = 20; // meters - ignore low accuracy readings
+
+// Enhanced accelerometer tracking with arc analysis
+let lastAccelerationDirection = 0;
 let currentAcceleration = 0;
 let smoothedAcceleration = 0;
 let accelerationHistory = [];
-let currentVelocity = 0; // Track velocity in m/s
+let currentVelocity = 0;
 let velocityHistory = [];
+let positionEstimate = { x: 0, y: 0, z: 0 }; // Estimated position from accelerometer
 let lastMotionTime = Date.now();
+
+// Arc detection state
+let currentArc = {
+    startTime: 0,
+    peakAcceleration: 0,
+    minAcceleration: 0,
+    totalDisplacement: 0,
+    directionChanges: 0,
+    startDirection: 0
+};
+let arcHistory = [];
+
+// Tuned parameters for better swing detection
 const SMOOTHING_FACTOR = 0.3;
-const DIRECTION_CHANGE_THRESHOLD = 1.0; // m/s² - reduced from 2.0 to 1.0 for more sensitivity
-const NOISE_FILTER = 0.3; // Reduced from 0.5 to 0.3 to detect gentler movements
-const VELOCITY_THRESHOLD = 0.15; // Reduced from 0.2 to 0.15
+const NOISE_FILTER = 0.25; // Lower for gentler movements
+const VELOCITY_THRESHOLD = 0.12;
+const VELOCITY_DECAY = 0.92;
+const MIN_SWING_INTERVAL = 350; // ms
+const MIN_ARC_MAGNITUDE = 1.2; // m/s² - minimum for small swings
+const DIRECTION_CHANGE_THRESHOLD = 0.8; // m/s²
 let lastSwingTime = 0;
-const MIN_SWING_INTERVAL = 400; // ms - reduced from 600 to 400 for faster detection
-let peakAcceleration = 0; // Track peak of current swing arc
-let valleyAcceleration = 0; // Track valley of current swing arc
-const PEAK_THRESHOLD = 1.5; // Reduced from 3.0 to 1.5 to detect smaller arcs
 
 // Screen management
 const screens = {
@@ -59,7 +81,21 @@ function startTracking() {
     lastAccelerationDirection = 0;
     smoothedAcceleration = 0;
     accelerationHistory = [];
+    velocityHistory = [];
+    positionHistory = [];
+    validPositions = [];
+    baselinePosition = null;
+    positionEstimate = { x: 0, y: 0, z: 0 };
     lastSwingTime = 0;
+    currentArc = {
+        startTime: Date.now(),
+        peakAcceleration: 0,
+        minAcceleration: 0,
+        totalDisplacement: 0,
+        directionChanges: 0,
+        startDirection: 0
+    };
+    arcHistory = [];
     
     showScreen('tracking');
     
@@ -70,8 +106,264 @@ function startTracking() {
     // Start motion listener
     window.addEventListener('devicemotion', handleMotion);
     
+    // Start GPS tracking for position calibration
+    if (navigator.geolocation) {
+        gpsWatchId = navigator.geolocation.watchPosition(
+            handleGPSUpdate,
+            handleGPSError,
+            {
+                enableHighAccuracy: true,
+                maximumAge: 1000,
+                timeout: 5000
+            }
+        );
+    }
+    
     // Update timer
     updateTimer();
+}
+
+function handleGPSUpdate(position) {
+    if (!isTracking) return;
+    
+    const { latitude, longitude, accuracy } = position.coords;
+    
+    // Ignore low accuracy readings
+    if (accuracy > GPS_ACCURACY_THRESHOLD) {
+        console.log('GPS accuracy too low:', accuracy);
+        return;
+    }
+    
+    const newPosition = { latitude, longitude, accuracy, timestamp: Date.now() };
+    
+    // Set baseline position if this is first good reading
+    if (!baselinePosition) {
+        baselinePosition = { latitude, longitude };
+        validPositions.push(newPosition);
+        console.log('📍 Baseline position set:', baselinePosition);
+        return;
+    }
+    
+    // Calculate distance from baseline
+    const distance = calculateDistance(
+        baselinePosition.latitude,
+        baselinePosition.longitude,
+        latitude,
+        longitude
+    );
+    
+    // Filter outliers - positions too far from baseline are GPS errors
+    if (distance > GPS_OUTLIER_THRESHOLD) {
+        console.log('🚫 GPS outlier filtered:', distance.toFixed(2), 'm from baseline');
+        return;
+    }
+    
+    // Valid position - add to history
+    positionHistory.push(newPosition);
+    validPositions.push(newPosition);
+    
+    if (positionHistory.length > MAX_POSITION_HISTORY) {
+        positionHistory.shift();
+    }
+    
+    console.log('✅ Valid GPS:', distance.toFixed(2), 'm from baseline, accuracy:', accuracy.toFixed(1), 'm');
+}
+
+function handleGPSError(error) {
+    console.log('GPS error:', error.message);
+}
+
+function calculateDistance(lat1, lon1, lat2, lon2) {
+    // Haversine formula for distance between two GPS coordinates
+    const R = 6371e3; // Earth radius in meters
+    const φ1 = lat1 * Math.PI / 180;
+    const φ2 = lat2 * Math.PI / 180;
+    const Δφ = (lat2 - lat1) * Math.PI / 180;
+    const Δλ = (lon2 - lon1) * Math.PI / 180;
+    
+    const a = Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
+              Math.cos(φ1) * Math.cos(φ2) *
+              Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    
+    return R * c; // Distance in meters
+}
+
+function handleMotion(event) {
+    if (!isTracking) return;
+    
+    const acc = event.accelerationIncludingGravity;
+    if (!acc) return;
+    
+    const currentTime = Date.now();
+    const dt = Math.min((currentTime - lastMotionTime) / 1000, 0.1);
+    lastMotionTime = currentTime;
+    
+    // Use Y-axis as primary swing direction
+    const y = acc.y || 0;
+    
+    // Smooth the acceleration
+    smoothedAcceleration = SMOOTHING_FACTOR * y + (1 - SMOOTHING_FACTOR) * smoothedAcceleration;
+    
+    // Filter noise
+    if (Math.abs(smoothedAcceleration) < NOISE_FILTER) {
+        currentAcceleration = 0;
+    } else {
+        currentAcceleration = smoothedAcceleration;
+    }
+    
+    // Calculate velocity
+    if (Math.abs(currentAcceleration) > NOISE_FILTER) {
+        currentVelocity = currentVelocity + (currentAcceleration * dt);
+    }
+    
+    currentVelocity = currentVelocity * VELOCITY_DECAY;
+    
+    if (Math.abs(currentVelocity) < VELOCITY_THRESHOLD) {
+        currentVelocity = 0;
+    }
+    
+    // Track position estimate from accelerometer (double integration)
+    if (Math.abs(currentVelocity) > VELOCITY_THRESHOLD) {
+        positionEstimate.y += currentVelocity * dt;
+    }
+    
+    // Store non-zero velocities
+    if (Math.abs(currentVelocity) > VELOCITY_THRESHOLD) {
+        velocityHistory.push(Math.abs(currentVelocity));
+        if (velocityHistory.length > 50) velocityHistory.shift();
+    }
+    
+    // Arc analysis - track the current swing arc
+    if (currentAcceleration > currentArc.peakAcceleration) {
+        currentArc.peakAcceleration = currentAcceleration;
+    }
+    if (currentAcceleration < currentArc.minAcceleration) {
+        currentArc.minAcceleration = currentAcceleration;
+    }
+    
+    currentArc.totalDisplacement = Math.abs(positionEstimate.y);
+    
+    // Determine direction
+    let currentDirection = 0;
+    if (currentAcceleration > DIRECTION_CHANGE_THRESHOLD) {
+        currentDirection = 1;
+    } else if (currentAcceleration < -DIRECTION_CHANGE_THRESHOLD) {
+        currentDirection = -1;
+    }
+    
+    // Track direction changes within the arc
+    if (currentDirection !== 0 && currentArc.startDirection === 0) {
+        currentArc.startDirection = currentDirection;
+    }
+    if (currentDirection !== 0 && 
+        lastAccelerationDirection !== 0 && 
+        currentDirection !== lastAccelerationDirection) {
+        currentArc.directionChanges++;
+    }
+    
+    // Calculate arc magnitude (how big was this swing?)
+    const arcMagnitude = Math.abs(currentArc.peakAcceleration - currentArc.minAcceleration);
+    const arcDuration = currentTime - currentArc.startTime;
+    
+    // Combine accelerometer data with GPS validation
+    let gpsConfidence = 0;
+    if (validPositions.length >= 2) {
+        // Check if GPS shows we're staying near baseline (as expected for swinging)
+        const recentGPS = validPositions.slice(-5);
+        const avgDistance = recentGPS.reduce((sum, pos) => {
+            return sum + calculateDistance(
+                baselinePosition.latitude,
+                baselinePosition.longitude,
+                pos.latitude,
+                pos.longitude
+            );
+        }, 0) / recentGPS.length;
+        
+        // Higher confidence if we're staying close to baseline
+        gpsConfidence = avgDistance < 3 ? 1.0 : avgDistance < 5 ? 0.7 : 0.4;
+    }
+    
+    // Detect swing completion with enhanced criteria
+    const shouldCountSwing = (
+        currentDirection !== 0 &&
+        lastAccelerationDirection !== 0 &&
+        currentDirection !== lastAccelerationDirection &&
+        currentTime - lastSwingTime > MIN_SWING_INTERVAL &&
+        arcMagnitude > MIN_ARC_MAGNITUDE && // Lower threshold for small swings
+        arcDuration > 200 && // Minimum arc duration
+        (gpsConfidence > 0.5 || validPositions.length < 2) // GPS confirms or not yet available
+    );
+    
+    if (shouldCountSwing) {
+        swingCount++;
+        lastSwingTime = currentTime;
+        
+        // Store arc data
+        arcHistory.push({
+            magnitude: arcMagnitude,
+            duration: arcDuration,
+            displacement: currentArc.totalDisplacement,
+            directionChanges: currentArc.directionChanges,
+            gpsConfidence: gpsConfidence
+        });
+        
+        // Reset arc tracking
+        currentArc = {
+            startTime: currentTime,
+            peakAcceleration: currentAcceleration,
+            minAcceleration: currentAcceleration,
+            totalDisplacement: 0,
+            directionChanges: 0,
+            startDirection: currentDirection
+        };
+        
+        // Reset position estimate for next arc
+        positionEstimate.y = 0;
+        
+        // Update UI
+        const swingCountEl = document.getElementById('swingCount');
+        swingCountEl.textContent = swingCount;
+        swingCountEl.closest('.stat-card-live')?.classList.add('pulse');
+        setTimeout(() => {
+            swingCountEl.closest('.stat-card-live')?.classList.remove('pulse');
+        }, 300);
+        
+        console.log('🎯 SWING DETECTED!', {
+            count: swingCount,
+            arcMagnitude: arcMagnitude.toFixed(2),
+            duration: arcDuration,
+            gpsConfidence: (gpsConfidence * 100).toFixed(0) + '%',
+            displacement: currentArc.totalDisplacement.toFixed(2)
+        });
+        
+        // Track intensity
+        const intensity = Math.abs(currentAcceleration);
+        if (intensity > maxIntensity) {
+            maxIntensity = intensity;
+            maxHeight = (intensity * intensity) / (2 * 9.8);
+            updateHeightDisplay(maxHeight);
+        }
+        
+        // Feedback
+        const ding = new Audio('ding.mp3');
+        ding.play().catch(err => console.log('Audio play failed:', err));
+        
+        if (navigator.vibrate) {
+            navigator.vibrate(50);
+        }
+    }
+    
+    // Update direction tracking
+    if (currentDirection !== 0) {
+        lastAccelerationDirection = currentDirection;
+    }
+    
+    // Store acceleration history
+    accelerationHistory.push(Math.abs(currentAcceleration));
+    if (accelerationHistory.length > 100) accelerationHistory.shift();
+    
+    updateLiveStats();
 }
 
 function updateHeightDisplay(heightInMeters) {
@@ -86,139 +378,6 @@ function updateHeightDisplay(heightInMeters) {
         // Keep in meters
         document.getElementById('maxHeight').textContent = `${heightInMeters.toFixed(1)} m`;
     }
-}
-
-function handleMotion(event) {
-    if (!isTracking) return;
-    
-    const acc = event.accelerationIncludingGravity;
-    if (!acc) return;
-    
-    // Calculate time delta
-    const now = Date.now();
-    const dt = Math.min((now - lastMotionTime) / 1000, 0.1); // Cap dt to prevent huge jumps
-    lastMotionTime = now;
-    
-    // Use Y-axis as primary swing direction (forward/backward on swing)
-    // Most phones in pocket will have Y-axis aligned with swing motion
-    const y = acc.y || 0;
-    
-    // Smooth the acceleration to reduce noise
-    smoothedAcceleration = SMOOTHING_FACTOR * y + (1 - SMOOTHING_FACTOR) * smoothedAcceleration;
-    
-    // Filter out noise
-    if (Math.abs(smoothedAcceleration) < NOISE_FILTER) {
-        currentAcceleration = 0;
-    } else {
-        currentAcceleration = smoothedAcceleration;
-    }
-    
-    // Calculate velocity: v = v0 + a*dt
-    // Only integrate acceleration if it's significant
-    if (Math.abs(currentAcceleration) > NOISE_FILTER) {
-        currentVelocity = currentVelocity + (currentAcceleration * dt);
-    }
-    
-    // Apply stronger decay to velocity to simulate friction/air resistance
-    const VELOCITY_DECAY = 0.92;
-    currentVelocity = currentVelocity * VELOCITY_DECAY;
-    
-    // If velocity is very small, snap to 0
-    if (Math.abs(currentVelocity) < VELOCITY_THRESHOLD) {
-        currentVelocity = 0;
-    }
-    
-    // Only store non-zero velocities for averaging (to get meaningful average speed)
-    if (Math.abs(currentVelocity) > VELOCITY_THRESHOLD) {
-        velocityHistory.push(Math.abs(currentVelocity));
-        if (velocityHistory.length > 50) velocityHistory.shift();
-    }
-    
-    // Track peaks and valleys in the acceleration arc
-    if (currentAcceleration > peakAcceleration) {
-        peakAcceleration = currentAcceleration;
-    }
-    if (currentAcceleration < valleyAcceleration) {
-        valleyAcceleration = currentAcceleration;
-    }
-    
-    // Determine current direction: -1 (negative), 0 (neutral), or 1 (positive)
-    let currentDirection = 0;
-    if (currentAcceleration > DIRECTION_CHANGE_THRESHOLD) {
-        currentDirection = 1;
-    } else if (currentAcceleration < -DIRECTION_CHANGE_THRESHOLD) {
-        currentDirection = -1;
-    }
-    
-    // Calculate the arc magnitude (how far did we swing?)
-    const arcMagnitude = Math.abs(peakAcceleration - valleyAcceleration);
-    
-    // Only count if:
-    // 1. Direction changed
-    // 2. Enough time has passed
-    // 3. The arc was significant enough (not just wobbling)
-    if (currentDirection !== 0 && 
-        lastAccelerationDirection !== 0 && 
-        currentDirection !== lastAccelerationDirection &&
-        now - lastSwingTime > MIN_SWING_INTERVAL &&
-        arcMagnitude > PEAK_THRESHOLD) {
-        
-        // Direction changed! Count a swing
-        swingCount++;
-        lastSwingTime = now;
-        
-        // Reset peak/valley tracking for next swing
-        peakAcceleration = currentAcceleration;
-        valleyAcceleration = currentAcceleration;
-        
-        // Update swing count with pulse effect
-        const swingCountEl = document.getElementById('swingCount');
-        swingCountEl.textContent = swingCount;
-        swingCountEl.closest('.stat-card-live')?.classList.add('pulse');
-        setTimeout(() => {
-            swingCountEl.closest('.stat-card-live')?.classList.remove('pulse');
-        }, 300);
-        
-        console.log('🎯 SWING!', {
-            count: swingCount,
-            direction: currentDirection > 0 ? 'forward' : 'backward',
-            acceleration: currentAcceleration.toFixed(2),
-            arcMagnitude: arcMagnitude.toFixed(2)
-        });
-        
-        // Track intensity and estimate height
-        // Rough estimation: intensity relates to swing arc, convert to approximate height
-        // Using physics approximation: higher acceleration = higher swing
-        const intensity = Math.abs(currentAcceleration);
-        if (intensity > maxIntensity) {
-            maxIntensity = intensity;
-            // Estimate height: acceleration to height conversion (rough approximation)
-            // Using v² = 2gh rearranged, where acceleration gives us velocity estimate
-            maxHeight = (intensity * intensity) / (2 * 9.8); // h = a²/(2g)
-            updateHeightDisplay(maxHeight);
-        }
-        
-        // Play ding sound
-        const ding = new Audio('ding.mp3');
-        ding.play().catch(err => console.log('Audio play failed:', err));
-        
-        // Vibration feedback
-        if (navigator.vibrate) {
-            navigator.vibrate(50);
-        }
-    }
-    
-    // Update direction tracking
-    if (currentDirection !== 0) {
-        lastAccelerationDirection = currentDirection;
-    }
-    
-    // Store for stats
-    accelerationHistory.push(Math.abs(currentAcceleration));
-    if (accelerationHistory.length > 100) accelerationHistory.shift();
-    
-    // Update live stats periodically
-    updateLiveStats();
 }
 
 function updateLiveStats() {
@@ -292,15 +451,20 @@ function stopTracking() {
     isTracking = false;
     window.removeEventListener('devicemotion', handleMotion);
     
+    // Stop GPS tracking
+    if (gpsWatchId !== null) {
+        navigator.geolocation.clearWatch(gpsWatchId);
+        gpsWatchId = null;
+    }
+    
     // Calculate session stats
     const duration = Math.floor((Date.now() - startTime) / 1000);
     
-    // Calculate average from stored velocities (already filtered for non-zero)
+    // Calculate average from stored velocities
     let avgSpeed = '0';
     if (velocityHistory.length > 0) {
         const avgVelocity = velocityHistory.reduce((a, b) => a + b, 0) / velocityHistory.length;
         
-        // Determine locale for speed units
         const locale = navigator.language || 'en-US';
         const isUS = locale.startsWith('en-US') || locale.startsWith('en-us');
         
@@ -319,8 +483,16 @@ function stopTracking() {
         duration,
         totalSwings: swingCount,
         avgSpeed: avgSpeed,
-        maxIntensity: Math.round(maxIntensity * 10)
+        maxIntensity: Math.round(maxIntensity * 10),
+        gpsDataPoints: validPositions.length,
+        arcData: arcHistory
     };
+    
+    console.log('📊 Session Summary:', {
+        swings: swingCount,
+        validGPSPoints: validPositions.length,
+        arcsRecorded: arcHistory.length
+    });
     
     showResults();
 }
