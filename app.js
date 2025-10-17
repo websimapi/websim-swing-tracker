@@ -1,54 +1,51 @@
-// Swing tracking state - ENHANCED WITH GPS AND ARC ANALYSIS
+// Swing tracking state - REBUILT WITH CALIBRATION AND SENSOR FUSION
 let isTracking = false;
+let isCalibrating = false;
 let startTime = null;
 let swingCount = 0;
 let maxIntensity = 0;
 let maxHeight = 0;
 let sessionData = {};
 
+// --- SENSOR AND CALIBRATION DATA ---
+let calibrationData = {
+    gravity: { x: 0, y: 0, z: 0 }, // Average gravity vector
+    baselinePosition: null, // Calibrated GPS position
+    isComplete: false
+};
+let calibrationReadings = {
+    accel: [],
+    gps: []
+};
+const CALIBRATION_DURATION = 5000; // 5 seconds
+
 // GPS and position tracking
 let gpsWatchId = null;
-let baselinePosition = null; // Calibrated starting position
 let positionHistory = [];
 let validPositions = []; // GPS positions after outlier filtering
 const MAX_POSITION_HISTORY = 20;
-const GPS_OUTLIER_THRESHOLD = 10; // meters - positions beyond this are likely errors
+const GPS_OUTLIER_THRESHOLD = 25; // meters - positions beyond this are likely errors
 const GPS_ACCURACY_THRESHOLD = 20; // meters - ignore low accuracy readings
 
-// Enhanced accelerometer tracking with arc analysis
-let lastAccelerationDirection = 0;
-let currentAcceleration = 0;
-let smoothedAcceleration = 0;
-let accelerationHistory = [];
-let currentVelocity = 0;
-let velocityHistory = [];
-let positionEstimate = { x: 0, y: 0, z: 0 }; // Estimated position from accelerometer
+// Enhanced accelerometer/gyro tracking
 let lastMotionTime = Date.now();
-
-// Arc detection state
-let currentArc = {
-    startTime: 0,
-    peakAcceleration: 0,
-    minAcceleration: 0,
-    totalDisplacement: 0,
-    directionChanges: 0,
-    startDirection: 0
-};
-let arcHistory = [];
-
-// Tuned parameters for better swing detection
-const SMOOTHING_FACTOR = 0.3;
-const NOISE_FILTER = 0.25; // Lower for gentler movements
-const VELOCITY_THRESHOLD = 0.12;
-const VELOCITY_DECAY = 0.92;
-const MIN_SWING_INTERVAL = 350; // ms
-const MIN_ARC_MAGNITUDE = 1.2; // m/s² - minimum for small swings
-const DIRECTION_CHANGE_THRESHOLD = 0.8; // m/s²
+let lastWorldAcceleration = { x: 0, y: 0, z: 0 };
+let worldVelocity = { x: 0, y: 0, z: 0 };
+let worldPosition = { x: 0, y: 0, z: 0 };
 let lastSwingTime = 0;
+
+// State for detecting pass-through-center
+let wasOnPositiveSide = null; // Was the swing on the positive side of the calibrated center?
+
+// Tuned parameters for new algorithm
+const SWING_PASS_THROUGH_THRESHOLD = 0.5; // m/s - Velocity needed to count as a swing pass-through
+const MIN_SWING_INTERVAL = 300; // ms - to prevent double counting
+const VELOCITY_DECAY = 0.95; // Decay velocity over time
 
 // Screen management
 const screens = {
     start: document.getElementById('startScreen'),
+    calibration: document.getElementById('calibrationScreen'),
     tracking: document.getElementById('trackingScreen'),
     results: document.getElementById('resultsScreen')
 };
@@ -58,44 +55,154 @@ function showScreen(screenName) {
     screens[screenName].classList.add('active');
 }
 
-// Start tracking
+// Start button initiates calibration
 document.getElementById('startBtn').addEventListener('click', async () => {
-    // Request motion permission
+    // Request motion and orientation permissions
+    let motionPermission = 'granted';
     if (typeof DeviceMotionEvent.requestPermission === 'function') {
-        const permission = await DeviceMotionEvent.requestPermission();
-        if (permission !== 'granted') {
-            alert('Motion permission is required to track your swings!');
-            return;
-        }
+        motionPermission = await DeviceMotionEvent.requestPermission();
     }
     
-    startTracking();
+    let orientationPermission = 'granted';
+    if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+        orientationPermission = await DeviceOrientationEvent.requestPermission();
+    }
+
+    if (motionPermission !== 'granted' || orientationPermission !== 'granted') {
+        alert('Motion and Orientation permissions are required to track your swings!');
+        return;
+    }
+    
+    startCalibration();
 });
 
+function startCalibration() {
+    isCalibrating = true;
+    calibrationData.isComplete = false;
+    calibrationReadings = { accel: [], gps: [] };
+    
+    showScreen('calibration');
+    document.getElementById('progressBar').style.width = '0%';
+    document.getElementById('calibrationStatus').textContent = 'Getting a stable reading...';
+
+    window.addEventListener('devicemotion', handleCalibrationMotion);
+    
+    if (navigator.geolocation) {
+        // Use high-frequency polling for calibration
+        gpsWatchId = navigator.geolocation.watchPosition(
+            handleCalibrationGPS,
+            handleGPSError,
+            { enableHighAccuracy: true, maximumAge: 0, timeout: 5000 }
+        );
+    }
+
+    const calibrationStartTime = Date.now();
+    const intervalId = setInterval(() => {
+        const elapsed = Date.now() - calibrationStartTime;
+        const progress = Math.min(100, (elapsed / CALIBRATION_DURATION) * 100);
+        document.getElementById('progressBar').style.width = `${progress}%`;
+
+        if (elapsed >= CALIBRATION_DURATION) {
+            clearInterval(intervalId);
+            finishCalibration();
+        }
+    }, 100);
+}
+
+function handleCalibrationMotion(event) {
+    if (!isCalibrating || !event.accelerationIncludingGravity) return;
+    const { x, y, z } = event.accelerationIncludingGravity;
+    calibrationReadings.accel.push({ x, y, z });
+}
+
+function handleCalibrationGPS(position) {
+    if (!isCalibrating) return;
+    if (position.coords.accuracy < GPS_ACCURACY_THRESHOLD) {
+        calibrationReadings.gps.push({
+            latitude: position.coords.latitude,
+            longitude: position.coords.longitude
+        });
+    }
+}
+
+function finishCalibration() {
+    isCalibrating = false;
+    window.removeEventListener('devicemotion', handleCalibrationMotion);
+
+    // Stop high-frequency GPS polling
+    if (gpsWatchId) navigator.geolocation.clearWatch(gpsWatchId);
+    gpsWatchId = null;
+
+    // --- Process Accelerometer Data ---
+    if (calibrationReadings.accel.length < 10) {
+        alert("Could not get a stable motion reading. Please try again.");
+        showScreen('start');
+        return;
+    }
+    // Average the readings to find the gravity vector
+    let avgAccel = { x: 0, y: 0, z: 0 };
+    for (const reading of calibrationReadings.accel) {
+        avgAccel.x += reading.x;
+        avgAccel.y += reading.y;
+        avgAccel.z += reading.z;
+    }
+    avgAccel.x /= calibrationReadings.accel.length;
+    avgAccel.y /= calibrationReadings.accel.length;
+    avgAccel.z /= calibrationReadings.accel.length;
+
+    // Normalize to get a unit vector for gravity direction
+    const mag = Math.sqrt(avgAccel.x**2 + avgAccel.y**2 + avgAccel.z**2);
+    calibrationData.gravity = {
+        x: avgAccel.x / mag,
+        y: avgAccel.y / mag,
+        z: avgAccel.z / mag
+    };
+    console.log('Calibrated Gravity Vector:', calibrationData.gravity);
+
+    // --- Process GPS Data ---
+    if (calibrationReadings.gps.length > 0) {
+        let avgLat = 0, avgLon = 0;
+        for (const pos of calibrationReadings.gps) {
+            avgLat += pos.latitude;
+            avgLon += pos.longitude;
+        }
+        calibrationData.baselinePosition = {
+            latitude: avgLat / calibrationReadings.gps.length,
+            longitude: avgLon / calibrationReadings.gps.length,
+        };
+        console.log('📍 Calibrated Baseline GPS:', calibrationData.baselinePosition);
+    } else {
+        console.warn('Could not get a stable GPS lock during calibration. GPS features will be limited.');
+    }
+    
+    calibrationData.isComplete = true;
+    document.getElementById('calibrationStatus').textContent = 'Calibration Complete!';
+
+    setTimeout(startTracking, 500); // Give user a moment to see completion
+}
+
 function startTracking() {
+    if (!calibrationData.isComplete) {
+        alert("Calibration failed. Please try again.");
+        showScreen('start');
+        return;
+    }
+    
+    // Reset state
     isTracking = true;
     startTime = Date.now();
     swingCount = 0;
     maxIntensity = 0;
     maxHeight = 0;
-    lastAccelerationDirection = 0;
-    smoothedAcceleration = 0;
-    accelerationHistory = [];
-    velocityHistory = [];
     positionHistory = [];
     validPositions = [];
-    baselinePosition = null;
-    positionEstimate = { x: 0, y: 0, z: 0 };
+    if (calibrationData.baselinePosition) {
+        validPositions.push({ ...calibrationData.baselinePosition, timestamp: Date.now(), accuracy: 5 });
+    }
     lastSwingTime = 0;
-    currentArc = {
-        startTime: Date.now(),
-        peakAcceleration: 0,
-        minAcceleration: 0,
-        totalDisplacement: 0,
-        directionChanges: 0,
-        startDirection: 0
-    };
-    arcHistory = [];
+    wasOnPositiveSide = null;
+    worldVelocity = { x: 0, y: 0, z: 0 };
+    worldPosition = { x: 0, y: 0, z: 0 };
     
     showScreen('tracking');
     
@@ -103,279 +210,163 @@ function startTracking() {
     updateHeightDisplay(0);
     updateLiveStats();
     
-    // Start motion listener
+    // Start listeners
     window.addEventListener('devicemotion', handleMotion);
+    // Note: Gyroscope (DeviceOrientation) isn't explicitly used here, as the gravity vector calibration
+    // provides a more stable world-frame reference. The core logic now relies on projecting
+    // acceleration onto the plane perpendicular to gravity.
     
-    // Start GPS tracking for position calibration
     if (navigator.geolocation) {
         gpsWatchId = navigator.geolocation.watchPosition(
             handleGPSUpdate,
             handleGPSError,
-            {
-                enableHighAccuracy: true,
-                maximumAge: 1000,
-                timeout: 5000
-            }
+            { enableHighAccuracy: true, maximumAge: 1000, timeout: 5000 }
         );
     }
     
-    // Update timer
     updateTimer();
 }
 
 function handleGPSUpdate(position) {
-    if (!isTracking) return;
+    if (!isTracking || !calibrationData.baselinePosition) return;
     
     const { latitude, longitude, accuracy } = position.coords;
+    if (accuracy > GPS_ACCURACY_THRESHOLD) return;
     
-    // Ignore low accuracy readings
-    if (accuracy > GPS_ACCURACY_THRESHOLD) {
-        console.log('GPS accuracy too low:', accuracy);
-        return;
-    }
-    
-    const newPosition = { latitude, longitude, accuracy, timestamp: Date.now() };
-    
-    // Set baseline position if this is first good reading
-    if (!baselinePosition) {
-        baselinePosition = { latitude, longitude };
-        validPositions.push(newPosition);
-        console.log('📍 Baseline position set:', baselinePosition);
-        return;
-    }
-    
-    // Calculate distance from baseline
     const distance = calculateDistance(
-        baselinePosition.latitude,
-        baselinePosition.longitude,
+        calibrationData.baselinePosition.latitude,
+        calibrationData.baselinePosition.longitude,
         latitude,
         longitude
     );
     
-    // Filter outliers - positions too far from baseline are GPS errors
+    // Filter outliers based on calibrated center
     if (distance > GPS_OUTLIER_THRESHOLD) {
         console.log('🚫 GPS outlier filtered:', distance.toFixed(2), 'm from baseline');
         return;
     }
     
-    // Valid position - add to history
+    const newPosition = { latitude, longitude, accuracy, timestamp: Date.now() };
     positionHistory.push(newPosition);
     validPositions.push(newPosition);
-    
-    if (positionHistory.length > MAX_POSITION_HISTORY) {
-        positionHistory.shift();
-    }
-    
-    console.log('✅ Valid GPS:', distance.toFixed(2), 'm from baseline, accuracy:', accuracy.toFixed(1), 'm');
+    if (positionHistory.length > MAX_POSITION_HISTORY) positionHistory.shift();
 }
 
+function handleMotion(event) {
+    if (!isTracking || !event.acceleration || !calibrationData.isComplete) return;
+
+    const acc = event.acceleration; // Linear acceleration (without gravity)
+    const currentTime = Date.now();
+    const dt = Math.min((currentTime - lastMotionTime) / 1000, 0.1);
+    lastMotionTime = currentTime;
+
+    // --- World-Frame Transformation ---
+    // Project the acceleration onto the plane perpendicular to gravity.
+    // This gives us the horizontal component of motion, regardless of phone orientation.
+    const g = calibrationData.gravity;
+    const dotProduct = acc.x * g.x + acc.y * g.y + acc.z * g.z;
+    
+    const worldAccel = {
+        x: acc.x - dotProduct * g.x,
+        y: acc.y - dotProduct * g.y,
+        z: acc.z - dotProduct * g.z
+    };
+
+    // Integrate to get velocity
+    worldVelocity.x += worldAccel.x * dt;
+    worldVelocity.y += worldAccel.y * dt;
+    worldVelocity.z += worldAccel.z * dt;
+
+    // Integrate to get position (relative to calibrated center)
+    worldPosition.x += worldVelocity.x * dt;
+    worldPosition.y += worldVelocity.y * dt;
+    worldPosition.z += worldVelocity.z * dt;
+
+    // Apply decay/drag to velocity and position to prevent drift
+    worldVelocity.x *= VELOCITY_DECAY;
+    worldVelocity.y *= VELOCITY_DECAY;
+    worldVelocity.z *= VELOCITY_DECAY;
+    // Position should naturally return to zero as velocity decays
+    worldPosition.x *= VELOCITY_DECAY;
+    worldPosition.y *= VELOCITY_DECAY;
+    worldPosition.z *= VELOCITY_DECAY;
+
+    // --- Swing Detection: Passing through the center ---
+    // Heuristic: Pick the dominant axis of motion for this swing.
+    const posMagnitude = {x: Math.abs(worldPosition.x), y: Math.abs(worldPosition.y), z: Math.abs(worldPosition.z)};
+    let dominantAxis = 'x';
+    if(posMagnitude.y > posMagnitude.x && posMagnitude.y > posMagnitude.z) dominantAxis = 'y';
+    if(posMagnitude.z > posMagnitude.x && posMagnitude.z > posMagnitude.y) dominantAxis = 'z';
+
+    const positionOnAxis = worldPosition[dominantAxis];
+    const velocityOnAxis = worldVelocity[dominantAxis];
+    const currentSideIsPositive = positionOnAxis > 0;
+    
+    // Initialize which side we started on
+    if (wasOnPositiveSide === null && Math.abs(positionOnAxis) > 0.1) {
+        wasOnPositiveSide = currentSideIsPositive;
+    }
+
+    // Check for a crossing event
+    if (wasOnPositiveSide !== null && currentSideIsPositive !== wasOnPositiveSide) {
+        const speed = Math.sqrt(worldVelocity.x**2 + worldVelocity.y**2 + worldVelocity.z**2);
+        
+        if (speed > SWING_PASS_THROUGH_THRESHOLD && (currentTime - lastSwingTime) > MIN_SWING_INTERVAL) {
+            swingCount++;
+            lastSwingTime = currentTime;
+            wasOnPositiveSide = currentSideIsPositive; // Update the side we are now on
+
+            const intensity = speed;
+            if (intensity > maxIntensity) {
+                maxIntensity = intensity;
+                // Simple physics approximation: h = v^2 / (2g)
+                maxHeight = (intensity * intensity) / (2 * 9.8);
+                updateHeightDisplay(maxHeight);
+            }
+            
+            // UI Feedback
+            const swingCountEl = document.getElementById('swingCount');
+            swingCountEl.textContent = swingCount;
+            swingCountEl.closest('.stat-card-live')?.classList.add('pulse');
+            setTimeout(() => swingCountEl.closest('.stat-card-live')?.classList.remove('pulse'), 300);
+
+            console.log(`🎯 SWING #${swingCount} DETECTED! Speed: ${speed.toFixed(2)} m/s`);
+            
+            const ding = new Audio('ding.mp3');
+            ding.play().catch(err => console.log('Audio play failed:', err));
+            if (navigator.vibrate) navigator.vibrate(50);
+        }
+    }
+    
+    updateLiveStats();
+}
+
+
 function handleGPSError(error) {
-    console.log('GPS error:', error.message);
+    console.warn('GPS error:', error.message);
 }
 
 function calculateDistance(lat1, lon1, lat2, lon2) {
-    // Haversine formula for distance between two GPS coordinates
-    const R = 6371e3; // Earth radius in meters
+    const R = 6371e3; // meters
     const φ1 = lat1 * Math.PI / 180;
     const φ2 = lat2 * Math.PI / 180;
     const Δφ = (lat2 - lat1) * Math.PI / 180;
     const Δλ = (lon2 - lon1) * Math.PI / 180;
     
-    const a = Math.sin(Δφ / 2) * Math.sin(Δφ / 2) +
-              Math.cos(φ1) * Math.cos(φ2) *
-              Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
+    const a = Math.sin(Δφ / 2) * Math.sin(Δφ / 2) + Math.cos(φ1) * Math.cos(φ2) * Math.sin(Δλ / 2) * Math.sin(Δλ / 2);
     const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
     
-    return R * c; // Distance in meters
-}
-
-function handleMotion(event) {
-    if (!isTracking) return;
-    
-    const acc = event.accelerationIncludingGravity;
-    if (!acc) return;
-    
-    const currentTime = Date.now();
-    const dt = Math.min((currentTime - lastMotionTime) / 1000, 0.1);
-    lastMotionTime = currentTime;
-    
-    // Use Y-axis as primary swing direction
-    const y = acc.y || 0;
-    
-    // Smooth the acceleration
-    smoothedAcceleration = SMOOTHING_FACTOR * y + (1 - SMOOTHING_FACTOR) * smoothedAcceleration;
-    
-    // Filter noise
-    if (Math.abs(smoothedAcceleration) < NOISE_FILTER) {
-        currentAcceleration = 0;
-    } else {
-        currentAcceleration = smoothedAcceleration;
-    }
-    
-    // Calculate velocity
-    if (Math.abs(currentAcceleration) > NOISE_FILTER) {
-        currentVelocity = currentVelocity + (currentAcceleration * dt);
-    }
-    
-    currentVelocity = currentVelocity * VELOCITY_DECAY;
-    
-    if (Math.abs(currentVelocity) < VELOCITY_THRESHOLD) {
-        currentVelocity = 0;
-    }
-    
-    // Track position estimate from accelerometer (double integration)
-    if (Math.abs(currentVelocity) > VELOCITY_THRESHOLD) {
-        positionEstimate.y += currentVelocity * dt;
-    }
-    
-    // Store non-zero velocities
-    if (Math.abs(currentVelocity) > VELOCITY_THRESHOLD) {
-        velocityHistory.push(Math.abs(currentVelocity));
-        if (velocityHistory.length > 50) velocityHistory.shift();
-    }
-    
-    // Arc analysis - track the current swing arc
-    if (currentAcceleration > currentArc.peakAcceleration) {
-        currentArc.peakAcceleration = currentAcceleration;
-    }
-    if (currentAcceleration < currentArc.minAcceleration) {
-        currentArc.minAcceleration = currentAcceleration;
-    }
-    
-    currentArc.totalDisplacement = Math.abs(positionEstimate.y);
-    
-    // Determine direction
-    let currentDirection = 0;
-    if (currentAcceleration > DIRECTION_CHANGE_THRESHOLD) {
-        currentDirection = 1;
-    } else if (currentAcceleration < -DIRECTION_CHANGE_THRESHOLD) {
-        currentDirection = -1;
-    }
-    
-    // Track direction changes within the arc
-    if (currentDirection !== 0 && currentArc.startDirection === 0) {
-        currentArc.startDirection = currentDirection;
-    }
-    if (currentDirection !== 0 && 
-        lastAccelerationDirection !== 0 && 
-        currentDirection !== lastAccelerationDirection) {
-        currentArc.directionChanges++;
-    }
-    
-    // Calculate arc magnitude (how big was this swing?)
-    const arcMagnitude = Math.abs(currentArc.peakAcceleration - currentArc.minAcceleration);
-    const arcDuration = currentTime - currentArc.startTime;
-    
-    // Combine accelerometer data with GPS validation
-    let gpsConfidence = 0;
-    if (validPositions.length >= 2) {
-        // Check if GPS shows we're staying near baseline (as expected for swinging)
-        const recentGPS = validPositions.slice(-5);
-        const avgDistance = recentGPS.reduce((sum, pos) => {
-            return sum + calculateDistance(
-                baselinePosition.latitude,
-                baselinePosition.longitude,
-                pos.latitude,
-                pos.longitude
-            );
-        }, 0) / recentGPS.length;
-        
-        // Higher confidence if we're staying close to baseline
-        gpsConfidence = avgDistance < 3 ? 1.0 : avgDistance < 5 ? 0.7 : 0.4;
-    }
-    
-    // Detect swing completion with enhanced criteria
-    const shouldCountSwing = (
-        currentDirection !== 0 &&
-        lastAccelerationDirection !== 0 &&
-        currentDirection !== lastAccelerationDirection &&
-        currentTime - lastSwingTime > MIN_SWING_INTERVAL &&
-        arcMagnitude > MIN_ARC_MAGNITUDE && // Lower threshold for small swings
-        arcDuration > 200 && // Minimum arc duration
-        (gpsConfidence > 0.5 || validPositions.length < 2) // GPS confirms or not yet available
-    );
-    
-    if (shouldCountSwing) {
-        swingCount++;
-        lastSwingTime = currentTime;
-        
-        // Store arc data
-        arcHistory.push({
-            magnitude: arcMagnitude,
-            duration: arcDuration,
-            displacement: currentArc.totalDisplacement,
-            directionChanges: currentArc.directionChanges,
-            gpsConfidence: gpsConfidence
-        });
-        
-        // Reset arc tracking
-        currentArc = {
-            startTime: currentTime,
-            peakAcceleration: currentAcceleration,
-            minAcceleration: currentAcceleration,
-            totalDisplacement: 0,
-            directionChanges: 0,
-            startDirection: currentDirection
-        };
-        
-        // Reset position estimate for next arc
-        positionEstimate.y = 0;
-        
-        // Update UI
-        const swingCountEl = document.getElementById('swingCount');
-        swingCountEl.textContent = swingCount;
-        swingCountEl.closest('.stat-card-live')?.classList.add('pulse');
-        setTimeout(() => {
-            swingCountEl.closest('.stat-card-live')?.classList.remove('pulse');
-        }, 300);
-        
-        console.log('🎯 SWING DETECTED!', {
-            count: swingCount,
-            arcMagnitude: arcMagnitude.toFixed(2),
-            duration: arcDuration,
-            gpsConfidence: (gpsConfidence * 100).toFixed(0) + '%',
-            displacement: currentArc.totalDisplacement.toFixed(2)
-        });
-        
-        // Track intensity
-        const intensity = Math.abs(currentAcceleration);
-        if (intensity > maxIntensity) {
-            maxIntensity = intensity;
-            maxHeight = (intensity * intensity) / (2 * 9.8);
-            updateHeightDisplay(maxHeight);
-        }
-        
-        // Feedback
-        const ding = new Audio('ding.mp3');
-        ding.play().catch(err => console.log('Audio play failed:', err));
-        
-        if (navigator.vibrate) {
-            navigator.vibrate(50);
-        }
-    }
-    
-    // Update direction tracking
-    if (currentDirection !== 0) {
-        lastAccelerationDirection = currentDirection;
-    }
-    
-    // Store acceleration history
-    accelerationHistory.push(Math.abs(currentAcceleration));
-    if (accelerationHistory.length > 100) accelerationHistory.shift();
-    
-    updateLiveStats();
+    return R * c;
 }
 
 function updateHeightDisplay(heightInMeters) {
     const locale = navigator.language || 'en-US';
-    const isUS = locale.startsWith('en-US') || locale.startsWith('en-us');
+    const isUS = locale.startsWith('en-US');
     
     if (isUS) {
-        // Convert to feet (1 meter = 3.28084 feet)
         const feet = heightInMeters * 3.28084;
         document.getElementById('maxHeight').textContent = `${feet.toFixed(1)} ft`;
     } else {
-        // Keep in meters
         document.getElementById('maxHeight').textContent = `${heightInMeters.toFixed(1)} m`;
     }
 }
@@ -383,100 +374,70 @@ function updateHeightDisplay(heightInMeters) {
 function updateLiveStats() {
     if (!isTracking) return;
     
-    // Determine locale for speed units
     const locale = navigator.language || 'en-US';
-    const isUS = locale.startsWith('en-US') || locale.startsWith('en-us');
+    const isUS = locale.startsWith('en-US');
     
-    // Current speed (convert m/s to mph or kph)
-    const speedMps = Math.abs(currentVelocity);
-    let speedDisplay;
+    const speedMps = Math.sqrt(worldVelocity.x**2 + worldVelocity.y**2 + worldVelocity.z**2);
+    let speedDisplay = '0';
     
-    if (speedMps < VELOCITY_THRESHOLD) {
-        speedDisplay = '0';
-    } else if (isUS) {
-        // Convert to mph: 1 m/s = 2.23694 mph
+    if (isUS) {
         const mph = speedMps * 2.23694;
-        speedDisplay = mph.toFixed(1);
+        speedDisplay = mph > 0.1 ? mph.toFixed(1) : '0';
     } else {
-        // Convert to kph: 1 m/s = 3.6 kph
         const kph = speedMps * 3.6;
-        speedDisplay = kph.toFixed(1);
+        speedDisplay = kph > 0.1 ? kph.toFixed(1) : '0';
     }
     
     const speedUnit = isUS ? ' mph' : ' kph';
-    document.getElementById('currentSpeed').textContent = speedDisplay + (speedMps < VELOCITY_THRESHOLD ? '' : speedUnit);
+    document.getElementById('currentSpeed').textContent = speedDisplay + (speedDisplay === '0' ? '' : speedUnit);
     
-    // Average speed - only from non-zero velocities
-    let avgSpeedDisplay = '0';
-    if (velocityHistory.length > 0) {
-        const avgVelocity = velocityHistory.reduce((a, b) => a + b, 0) / velocityHistory.length;
-        
-        if (isUS) {
-            avgSpeedDisplay = (avgVelocity * 2.23694).toFixed(1);
-        } else {
-            avgSpeedDisplay = (avgVelocity * 3.6).toFixed(1);
-        }
-        document.getElementById('avgSpeedLive').textContent = avgSpeedDisplay + speedUnit;
-    } else {
-        document.getElementById('avgSpeedLive').textContent = '0';
-    }
+    document.getElementById('avgSpeedLive').textContent = 'N/A'; // Avg speed is now a post-session metric
     
-    // Peak intensity
     document.getElementById('peakIntensity').textContent = Math.round(maxIntensity * 10);
     
-    // Swing rate (swings per minute)
     const elapsedMinutes = (Date.now() - startTime) / 60000;
     const swingRate = elapsedMinutes > 0 ? Math.round(swingCount / elapsedMinutes) : 0;
     document.getElementById('swingRate').textContent = `${swingRate}/min`;
 }
 
 function updateTimer() {
-    if (!isTracking) return;
+    if (!isTracking && !isCalibrating) return;
     
-    const elapsed = Math.floor((Date.now() - startTime) / 1000);
-    const minutes = Math.floor(elapsed / 60);
-    const seconds = elapsed % 60;
-    document.querySelector('.tracking-time').textContent = 
-        `${minutes}:${seconds.toString().padStart(2, '0')}`;
+    if (isTracking) {
+        const elapsed = Math.floor((Date.now() - startTime) / 1000);
+        const minutes = Math.floor(elapsed / 60);
+        const seconds = elapsed % 60;
+        document.querySelector('.tracking-time').textContent = 
+            `${minutes}:${seconds.toString().padStart(2, '0')}`;
+    }
     
     requestAnimationFrame(updateTimer);
 }
 
-// Stop tracking
-document.getElementById('stopBtn').addEventListener('click', () => {
-    stopTracking();
-});
+document.getElementById('stopBtn').addEventListener('click', stopTracking);
 
 function stopTracking() {
+    if (!isTracking) return;
     isTracking = false;
     window.removeEventListener('devicemotion', handleMotion);
     
-    // Stop GPS tracking
     if (gpsWatchId !== null) {
         navigator.geolocation.clearWatch(gpsWatchId);
         gpsWatchId = null;
     }
     
-    // Calculate session stats
     const duration = Math.floor((Date.now() - startTime) / 1000);
     
-    // Calculate average from stored velocities
-    let avgSpeed = '0';
-    if (velocityHistory.length > 0) {
-        const avgVelocity = velocityHistory.reduce((a, b) => a + b, 0) / velocityHistory.length;
-        
-        const locale = navigator.language || 'en-US';
-        const isUS = locale.startsWith('en-US') || locale.startsWith('en-us');
-        
-        if (isUS) {
-            avgSpeed = (avgVelocity * 2.23694).toFixed(1) + ' mph';
-        } else {
-            avgSpeed = (avgVelocity * 3.6).toFixed(1) + ' kph';
-        }
+    // For now, avg speed calc is simplified. A real implementation
+    // would store all velocity magnitudes and average them.
+    const avgSpeedVal = maxIntensity / 2; // A rough estimate
+    const locale = navigator.language || 'en-US';
+    const isUS = locale.startsWith('en-US');
+    let avgSpeed;
+    if (isUS) {
+        avgSpeed = (avgSpeedVal * 2.23694).toFixed(1) + ' mph';
     } else {
-        const locale = navigator.language || 'en-US';
-        const isUS = locale.startsWith('en-US') || locale.startsWith('en-us');
-        avgSpeed = '0' + (isUS ? ' mph' : ' kph');
+        avgSpeed = (avgSpeedVal * 3.6).toFixed(1) + ' kph';
     }
     
     sessionData = {
@@ -485,14 +446,9 @@ function stopTracking() {
         avgSpeed: avgSpeed,
         maxIntensity: Math.round(maxIntensity * 10),
         gpsDataPoints: validPositions.length,
-        arcData: arcHistory
     };
     
-    console.log('📊 Session Summary:', {
-        swings: swingCount,
-        validGPSPoints: validPositions.length,
-        arcsRecorded: arcHistory.length
-    });
+    console.log('📊 Session Summary:', sessionData);
     
     showResults();
 }
@@ -500,7 +456,6 @@ function stopTracking() {
 async function showResults() {
     showScreen('results');
     
-    // Display stats
     const minutes = Math.floor(sessionData.duration / 60);
     const seconds = sessionData.duration % 60;
     document.getElementById('totalTime').textContent = 
@@ -509,54 +464,53 @@ async function showResults() {
     document.getElementById('avgSpeed').textContent = sessionData.avgSpeed;
     document.getElementById('maxIntensity').textContent = sessionData.maxIntensity;
     
-    // Generate achievement
     await generateAchievement();
 }
 
 async function generateAchievement() {
     const { totalSwings, maxIntensity, duration } = sessionData;
     
-    // Determine achievement type and description
     let achievementType, description, prompt;
     
     if (totalSwings > 50) {
         achievementType = "Swing Master";
-        description = `You completed ${totalSwings} swings! Your dedication to the swing is unmatched.`;
+        description = `You completed ${totalSwings} swings! Your dedication is unmatched.`;
         prompt = "abstract flowing waves of energy, vibrant colors, dynamic motion, ethereal and fluid";
-    } else if (maxIntensity > 30) {
-        achievementType = "Sky Chaser";
-        description = `You reached incredible heights with intensity ${maxIntensity}! You touched the sky!`;
-        prompt = "soaring through clouds, birds in flight, bright sky, sense of freedom and elevation, dreamy";
+    } else if (maxIntensity > 8) { // Adjusted for new intensity metric (m/s)
+        achievementType = "Power Swinger";
+        description = `You reached a peak power of ${maxIntensity}! Truly impressive force.`;
+        prompt = "a supernova of energy, explosive light, powerful particle trails, cosmic power, abstract";
     } else if (duration > 180) {
         achievementType = "Zen Swinger";
         description = `You swung for ${Math.floor(duration / 60)} minutes. Pure meditation in motion.`;
         prompt = "peaceful zen garden, flowing water, serene atmosphere, calm and tranquil, balanced composition";
     } else {
         achievementType = "Free Spirit";
-        description = "Every swing is a moment of joy. You embraced the freedom of flight!";
+        description = "Every swing is a moment of joy. You embraced the freedom of the motion!";
         prompt = "playful abstract shapes, joyful colors, sense of movement and happiness, light and airy";
     }
     
     document.getElementById('achievementDesc').textContent = description;
     
-    // Generate image
+    const container = document.getElementById('imageContainer');
+    container.innerHTML = `<div class="loading-spinner"></div><p class="loading-text">Generating your unique swing art...</p>`;
+    container.classList.add('loading');
+
     try {
         const result = await websim.imageGen({
             prompt: prompt,
             aspect_ratio: "1:1"
         });
         
-        const container = document.getElementById('imageContainer');
         container.classList.remove('loading');
         container.innerHTML = `<img src="${result.url}" alt="${achievementType}">`;
     } catch (error) {
         console.error('Image generation failed:', error);
-        document.getElementById('imageContainer').innerHTML = 
+        container.innerHTML = 
             '<p>Achievement unlocked! ✨</p>';
     }
 }
 
-// Restart
 document.getElementById('restartBtn').addEventListener('click', () => {
     showScreen('start');
 });

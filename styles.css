@@ -123,6 +123,40 @@ h1 {
     line-height: 1.4;
 }
 
+/* Calibration Screen */
+.calibration-container {
+    text-align: center;
+    width: 100%;
+    max-width: 400px;
+}
+
+.calibration-container h2 {
+    font-size: 2.2rem;
+    margin-bottom: 1rem;
+}
+
+.progress-container {
+    width: 100%;
+    height: 20px;
+    background: rgba(255, 255, 255, 0.1);
+    border-radius: 20px;
+    margin: 3rem 0 1rem;
+    overflow: hidden;
+}
+
+.progress-bar {
+    width: 0%;
+    height: 100%;
+    background: #fff;
+    border-radius: 20px;
+    transition: width 0.2s linear;
+}
+
+.calibration-status {
+    font-size: 0.9rem;
+    opacity: 0.7;
+}
+
 /* Tracking Screen */
 .tracking-container {
     text-align: center;
